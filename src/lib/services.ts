@@ -6305,8 +6305,8 @@ export async function updateAquisicaoCategoriaBulk(params: {
       return false;
     });
 
-    const matchedItemIds = new Set(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
-    const matchedCodigos = new Set(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0));
+    const matchedItemIds = new Set<string>(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
+    const matchedCodigos = new Set<number>(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c: number) => !Number.isNaN(c) && c > 0));
 
     const matchedSols = (allSols || []).filter((sol: any) => {
       if (sol?.item_id && (idSet.has(String(sol.item_id)) || matchedItemIds.has(String(sol.item_id)))) return true;
@@ -6491,8 +6491,8 @@ export async function updateServicosCategoriaBulk(params: {
       return false;
     });
 
-    const matchedItemNums = new Set(
-      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    const matchedItemNums = new Set<number>(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n: number) => !Number.isNaN(n))
     );
 
     const matchedServs = (allServs || []).filter((s: any) => {
@@ -6540,8 +6540,8 @@ export async function updateServicosCategoriaBulk(params: {
     });
 
     const matchedCatIds = matchedCatalog.map((s: any) => String(s.id)).filter(Boolean);
-    const matchedItemNums = new Set(
-      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    const matchedItemNums = new Set<number>(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n: number) => !Number.isNaN(n))
     );
 
     if (matchedCatIds.length > 0) {
@@ -6637,8 +6637,8 @@ export async function updateAquisicaoUnidadeBulk(params: {
       return false;
     });
 
-    const matchedItemIds = new Set(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
-    const matchedCodigos = new Set(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0));
+    const matchedItemIds = new Set<string>(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
+    const matchedCodigos = new Set<number>(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c: number) => !Number.isNaN(c) && c > 0));
 
     const matchedSols = (allSols || []).filter((sol: any) => {
       if (sol?.item_id && (idSet.has(String(sol.item_id)) || matchedItemIds.has(String(sol.item_id)))) return true;
@@ -6796,8 +6796,8 @@ export async function updateServicosUnidadeBulk(params: {
       return false;
     });
 
-    const matchedItemNums = new Set(
-      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    const matchedItemNums = new Set<number>(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n: number) => !Number.isNaN(n))
     );
 
     const matchedServs = (allServs || []).filter((s: any) => {
@@ -6845,8 +6845,8 @@ export async function updateServicosUnidadeBulk(params: {
     });
 
     const matchedCatIds = matchedCatalog.map((s: any) => String(s.id)).filter(Boolean);
-    const matchedItemNums = new Set(
-      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    const matchedItemNums = new Set<number>(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n: number) => !Number.isNaN(n))
     );
 
     if (matchedCatIds.length > 0) {
