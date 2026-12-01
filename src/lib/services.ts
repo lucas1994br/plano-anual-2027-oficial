@@ -2,6 +2,7 @@
 import { supabase } from "./supabaseClient.ts";
 export { supabase };
 import * as gs from "./googleSheetsClient.ts";
+import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, TransferOriginType } from "./transferOrigin.ts";
 
 function normalizePeriodo(p: any) {
   if (!p) return p;
@@ -4713,7 +4714,8 @@ export async function transferirSolicitacoesParaGerenciaBulk(
   targetDiretoriaId?: string,
   origemSigla?: string,
   novoStatus: SolicitacaoStatus = "rascunho",
-  skipLog: boolean = false
+  skipLog: boolean = false,
+  origemTipo: TransferOriginType = "diretoria"
 ): Promise<void> {
   if (ids.length === 0) return;
 
@@ -4768,7 +4770,7 @@ export async function transferirSolicitacoesParaGerenciaBulk(
     console.warn("Não foi possível inferir diretoria_id da gerência:", e);
   }
 
-  const tagOrigem = origemSigla ? `[Transferido da Diretoria ${origemSigla}]` : "";
+  const tagOrigem = origemSigla ? buildTransferOriginTag({ tipo: origemTipo, sigla: origemSigla }) : "";
 
   if (gs.isGoogleSheetsActive()) {
     const targetGer = (gerencias || []).find((g: any) => String(g.id) === String(finalTargetGerId));
@@ -4782,11 +4784,20 @@ export async function transferirSolicitacoesParaGerenciaBulk(
         gerencia_id: finalTargetGerId,
         diretoria_id: targetDirId,
         status: novoStatus,
+        ...(tagOrigem ? { observacao: tagOrigem } : {}),
         updated_at: now,
       }));
       ops.push(gs.gsUpdateSolicitacoesBulkData(bulkItems));
     } else {
       ops.push(gs.gsTransferirSolicitacoesParaGerenciaBulk(ids, finalTargetGerId, targetDirId));
+      if (tagOrigem) {
+        const obsItems = ids.map((id: string) => ({
+          id,
+          observacao: tagOrigem,
+          updated_at: now,
+        }));
+        ops.push(gs.gsUpdateSolicitacoesBulkData(obsItems));
+      }
     }
 
     if (!skipLog) {
@@ -4795,6 +4806,7 @@ export async function transferirSolicitacoesParaGerenciaBulk(
           acao: "transferir_para_gerencia_bulk",
           gerencia_destino_id: finalTargetGerId,
           diretoria_destino_id: targetDirId,
+          origem_tipo: origemTipo,
           origem_sigla: origemSigla,
           status: novoStatus,
         })
@@ -4825,12 +4837,7 @@ export async function transferirSolicitacoesParaGerenciaBulk(
 
     if (currentRows && currentRows.length > 0) {
       for (const row of currentRows) {
-        const obsAtual = row.observacao || "";
-        const novaObs = obsAtual.includes(tagOrigem)
-          ? obsAtual
-          : obsAtual
-            ? `${tagOrigem} ${obsAtual}`
-            : tagOrigem;
+        const novaObs = mergeTransferOriginIntoObservacao(row.observacao, tagOrigem);
         await supabase
           .from("solicitacoes")
           .update({
@@ -4862,6 +4869,7 @@ export async function transferirSolicitacoesParaGerenciaBulk(
       acao: "transferir_para_gerencia_bulk",
       gerencia_destino_id: finalTargetGerId,
       diretoria_destino_id: finalTargetDirId,
+      origem_tipo: origemTipo,
       origem_sigla: origemSigla,
       status: novoStatus,
     });
@@ -5166,11 +5174,18 @@ export async function transferirCategoriaAquisicao(params: {
     const ops: Promise<any>[] = [];
 
     if (incluirCustoFinanceiro && idsOrigem.length > 0 && firstGerId) {
+      const solById = new Map<string, any>();
+      solsFiltradas.forEach((s: any) => {
+        if (s?.id) solById.set(String(s.id), s);
+      });
       const bulkItems = idsOrigem.map((id: string) => ({
         id,
         gerencia_id: firstGerId,
         diretoria_id: firstDirId,
         status: "aprovado",
+        ...(tagOrigem
+          ? { observacao: mergeTransferOriginIntoObservacao(solById.get(String(id))?.observacao, tagOrigem) }
+          : {}),
         updated_at: now,
       }));
       ops.push(gs.gsUpdateSolicitacoesBulkData(bulkItems));

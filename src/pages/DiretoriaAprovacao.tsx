@@ -10,7 +10,8 @@ import { AccessCodeScreen } from "@/components/ui/AccessCodeScreen";
 import { PlanItem, SolicitacaoStatus, ServicoItem, GrauPrioridade, Diretoria, Gerencia } from "@/types/plan";
 import { useMaterialDescriptions } from "@/hooks/useMaterialDescriptions";
 import { useActivityRestrictions } from "@/hooks/useActivityRestrictions";
-import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos } from "@/lib/services";
+import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos } from "@/lib/services";
+import { buildTransferOriginMapFromLogs, buildTransferOriginTag, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin } from "@/lib/transferOrigin";
 import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/common/BulkActionDialogs";
 import { ServicoEditDialog, AquisicaoEditDialog } from "@/components/common/ItemEditDialogs";
 import { DesfazerTransferenciaDialog } from "@/components/common/DesfazerTransferenciaDialog";
@@ -483,6 +484,13 @@ const DiretoriaAprovacao = () => {
     refetchOnWindowFocus: true,
   });
 
+  const { data: logsAtividades = [] } = useQuery({
+    queryKey: ["logs-transferencia-origem"],
+    queryFn: getLogsAtividades,
+    enabled: !!authenticated,
+    staleTime: 60 * 1000,
+  });
+
   // Listener para sincronização automática quando serviços forem atualizados no Painel Administrativo
   useEffect(() => {
     const handleServicosCatalogoUpdate = () => {
@@ -567,6 +575,11 @@ const DiretoriaAprovacao = () => {
     });
     return map;
   }, [diretorias]);
+
+  const transferOriginByItemId = useMemo(
+    () => buildTransferOriginMapFromLogs(logsAtividades, diretoriaMap, globalGerenciaMap),
+    [logsAtividades, diretoriaMap, globalGerenciaMap]
+  );
 
   // Converter solicitações para o formato de PlanItem (apenas itens enviados para fluxo de aprovação)
   const items: PlanItem[] = useMemo(() => {
@@ -1820,15 +1833,18 @@ const DiretoriaAprovacao = () => {
       return;
     }
 
+    const existingRow = (solicitacoes as any[]).find((row: any) => row?.id === id);
+    const safeObservacao = preserveTransferOriginInObservacao(existingRow?.observacao, observacao);
+
     const queryKey = solicitacoesQueryKey;
     queryClient.setQueryData(queryKey, (current: any) => {
       if (!Array.isArray(current)) return current;
       return current.map((row: any) => 
-        row?.id === id ? { ...row, observacao } : row
+        row?.id === id ? { ...row, observacao: safeObservacao } : row
       );
     });
 
-    await updateSolicitacao(id, { observacao });
+    await updateSolicitacao(id, { observacao: safeObservacao });
     queryClient.invalidateQueries({ queryKey: ["solicitacoes"] });
   };
 
@@ -1949,7 +1965,9 @@ const DiretoriaAprovacao = () => {
   };
 
   const handleUpdateObservacaoDiretoria = async (codigo: number, observacao: string) => {
-    await ensureSolicitacaoDiretoria(codigo, { observacao });
+    const existingItem = itensProprios.find((i) => i.codigo === codigo);
+    const safeObservacao = preserveTransferOriginInObservacao(existingItem?.observacao, observacao);
+    await ensureSolicitacaoDiretoria(codigo, { observacao: safeObservacao });
   };
 
   const handleUpdatePrioridadeDiretoria = async (codigo: number, prioridade: PlanItem["prioridade"]) => {
@@ -3338,19 +3356,35 @@ const DiretoriaAprovacao = () => {
 
           if (idsParaTransferir.length > 0) {
             const transferTask = (async () => {
-              await transferirSolicitacoesParaGerenciaBulk(
-                idsParaTransferir,
-                effectiveTargetGerId,
-                finalTargetDirId,
-                siglaUpper,
-                comCusto ? "aprovado" : "rascunho",
-                true
-              );
-              if (!comCusto) {
-                await updateSolicitacoesBulkData(idsParaTransferir, {
-                  qtd_estimada: 0,
-                  observacao: `[Transferido sem custo da Diretoria ${siglaUpper}]`,
+              const groups = new Map<string, { tipo: "diretoria" | "gerencia"; sigla: string; ids: string[] }>();
+              for (const itemOrigem of itensFiltrados) {
+                if (!itemOrigem.id) continue;
+                const origin = detectCurrentTransferOrigin({
+                  gerenciaId: itemOrigem.gerencia_id,
+                  diretoriaSigla: siglaUpper,
+                  gerenciasMap: globalGerenciaMap,
                 });
+                const key = `${origin.tipo}:${origin.sigla}`;
+                const group = groups.get(key) || { ...origin, ids: [] };
+                group.ids.push(itemOrigem.id);
+                groups.set(key, group);
+              }
+              for (const group of groups.values()) {
+                await transferirSolicitacoesParaGerenciaBulk(
+                  group.ids,
+                  effectiveTargetGerId,
+                  finalTargetDirId,
+                  group.sigla,
+                  comCusto ? "aprovado" : "rascunho",
+                  true,
+                  group.tipo
+                );
+                if (!comCusto) {
+                  await updateSolicitacoesBulkData(group.ids, {
+                    qtd_estimada: 0,
+                    observacao: buildTransferOriginTag({ tipo: group.tipo, sigla: group.sigla, semCusto: true }),
+                  });
+                }
               }
             })();
 
@@ -3442,31 +3476,54 @@ const DiretoriaAprovacao = () => {
 
           const transferTask = (async () => {
             if (uuidIds.length > 0) {
-              await transferirSolicitacoesParaGerenciaBulk(
-                uuidIds,
-                effectiveTargetGerId,
-                finalTargetDirId,
-                siglaUpper,
-                comCusto ? "aprovado" : "rascunho",
-                true
-              );
-              if (!comCusto) {
-                await updateSolicitacoesBulkData(uuidIds, {
-                  qtd_estimada: 0,
-                  observacao: `[Transferido sem custo da Diretoria ${siglaUpper}]`,
+              const uuidSet = new Set(uuidIds);
+              const groups = new Map<string, { tipo: "diretoria" | "gerencia"; sigla: string; ids: string[] }>();
+              for (const itemOrigem of itensFiltrados) {
+                if (!itemOrigem.id || !uuidSet.has(itemOrigem.id)) continue;
+                const origin = detectCurrentTransferOrigin({
+                  gerenciaId: itemOrigem.gerencia_id,
+                  diretoriaSigla: siglaUpper,
+                  gerenciasMap: globalGerenciaMap,
                 });
+                const key = `${origin.tipo}:${origin.sigla}`;
+                const group = groups.get(key) || { ...origin, ids: [] };
+                group.ids.push(itemOrigem.id);
+                groups.set(key, group);
+              }
+              for (const group of groups.values()) {
+                await transferirSolicitacoesParaGerenciaBulk(
+                  group.ids,
+                  effectiveTargetGerId,
+                  finalTargetDirId,
+                  group.sigla,
+                  comCusto ? "aprovado" : "rascunho",
+                  true,
+                  group.tipo
+                );
+                if (!comCusto) {
+                  await updateSolicitacoesBulkData(group.ids, {
+                    qtd_estimada: 0,
+                    observacao: buildTransferOriginTag({ tipo: group.tipo, sigla: group.sigla, semCusto: true }),
+                  });
+                }
               }
             }
 
             if (codeItems.length > 0) {
               await Promise.all(
-                codeItems.map((codigo) =>
-                  ensureSolicitacaoDiretoria(codigo, {
+                codeItems.map((codigo) => {
+                  const itemOrigem = itensFiltrados.find((i) => i.codigo === codigo);
+                  const origin = detectCurrentTransferOrigin({
+                    gerenciaId: itemOrigem?.gerencia_id,
+                    diretoriaSigla: siglaUpper,
+                    gerenciasMap: globalGerenciaMap,
+                  });
+                  return ensureSolicitacaoDiretoria(codigo, {
                     status: comCusto ? "aprovado" : "rascunho",
                     qtdEstimada: comCusto ? undefined : 0,
-                    observacao: `[Transferido da Diretoria ${siglaUpper}]`,
-                  })
-                )
+                    observacao: buildTransferOriginTag({ tipo: origin.tipo, sigla: origin.sigla, semCusto: !comCusto }),
+                  });
+                })
               );
             }
           })();
@@ -3779,15 +3836,37 @@ const DiretoriaAprovacao = () => {
           }
 
           if (uuidIds.length > 0) {
-            await transferirSolicitacoesParaGerenciaBulk(uuidIds, effectiveTargetGerId, finalTargetDirId, siglaUpper);
+            const uuidSet = new Set(uuidIds);
+            const groups = new Map<string, { tipo: "diretoria" | "gerencia"; sigla: string; ids: string[] }>();
+            for (const itemOrigem of itensProprios) {
+              if (!itemOrigem.id || !uuidSet.has(itemOrigem.id)) continue;
+              const origin = detectCurrentTransferOrigin({
+                gerenciaId: itemOrigem.gerencia_id,
+                diretoriaSigla: siglaUpper,
+                gerenciasMap: globalGerenciaMap,
+              });
+              const key = `${origin.tipo}:${origin.sigla}`;
+              const group = groups.get(key) || { ...origin, ids: [] };
+              group.ids.push(itemOrigem.id);
+              groups.set(key, group);
+            }
+            for (const group of groups.values()) {
+              await transferirSolicitacoesParaGerenciaBulk(group.ids, effectiveTargetGerId, finalTargetDirId, group.sigla, "rascunho", false, group.tipo);
+            }
           }
 
           for (const codigo of codeItems) {
+            const itemOrigem = itensProprios.find((i) => i.codigo === codigo);
+            const origin = detectCurrentTransferOrigin({
+              gerenciaId: itemOrigem?.gerencia_id,
+              diretoriaSigla: siglaUpper,
+              gerenciasMap: globalGerenciaMap,
+            });
             await ensureSolicitacaoDiretoria(codigo, {
               status: "rascunho",
               gerencia_id: effectiveTargetGerId,
               diretoria_id: finalTargetDirId,
-              observacao: `[Transferido da Diretoria ${siglaUpper}]`,
+              observacao: buildTransferOriginTag(origin),
             });
           }
 
@@ -3808,7 +3887,23 @@ const DiretoriaAprovacao = () => {
         } else if (bulkSource === "aquisicao_recebidos") {
           const ids = Array.from(selectedItems).filter((id): id is string => typeof id === "string");
           if (ids.length > 0) {
-            await transferirSolicitacoesParaGerenciaBulk(ids, effectiveTargetGerId, finalTargetDirId, siglaUpper);
+            const idSet = new Set(ids);
+            const groups = new Map<string, { tipo: "diretoria" | "gerencia"; sigla: string; ids: string[] }>();
+            for (const itemOrigem of items) {
+              if (!itemOrigem.id || !idSet.has(itemOrigem.id)) continue;
+              const origin = detectCurrentTransferOrigin({
+                gerenciaId: itemOrigem.gerencia_id,
+                diretoriaSigla: siglaUpper,
+                gerenciasMap: globalGerenciaMap,
+              });
+              const key = `${origin.tipo}:${origin.sigla}`;
+              const group = groups.get(key) || { ...origin, ids: [] };
+              group.ids.push(itemOrigem.id);
+              groups.set(key, group);
+            }
+            for (const group of groups.values()) {
+              await transferirSolicitacoesParaGerenciaBulk(group.ids, effectiveTargetGerId, finalTargetDirId, group.sigla, "rascunho", false, group.tipo);
+            }
           }
 
           setSelectedItems(new Set());
@@ -3862,13 +3957,16 @@ const DiretoriaAprovacao = () => {
       // Fluxo individual
       if (!item) return;
 
-      const tagOrigem = `[Transferido da Diretoria ${siglaUpper}]`;
-
       if (tipo === "aquisicao") {
         const planItem = item as PlanItem;
+        const origin = detectCurrentTransferOrigin({
+          gerenciaId: planItem.gerencia_id,
+          diretoriaSigla: siglaUpper,
+          gerenciasMap: globalGerenciaMap,
+        });
+        const tagOrigem = buildTransferOriginTag(origin);
         const itemId = planItem.id;
-        const obsAtual = planItem.observacao || "";
-        const novaObs = obsAtual.includes(tagOrigem) ? obsAtual : (obsAtual ? `${tagOrigem} ${obsAtual}` : tagOrigem);
+        const novaObs = mergeTransferOriginIntoObservacao(planItem.observacao, tagOrigem);
 
         if (!itemId && planItem.codigo) {
           await ensureSolicitacaoDiretoria(planItem.codigo, {
@@ -3890,6 +3988,10 @@ const DiretoriaAprovacao = () => {
           acao: "transferir_para_gerencia",
           item_codigo: planItem.codigo,
           descricao: planItem.descricao,
+          sourceDiretoriaId: sourceDirId,
+          origem_tipo: origin.tipo,
+          origem_sigla: origin.sigla,
+          origem_gerencia_id: planItem.gerencia_id,
           diretoria_destino_id: finalTargetDirId,
           diretoria_destino_sigla: dirDestinoSigla,
           gerencia_destino_id: effectiveTargetGerId,
@@ -3902,13 +4004,14 @@ const DiretoriaAprovacao = () => {
           if (!Array.isArray(old)) return old;
           return old.map((i: any) =>
             i.id === itemId || (planItem.codigo && i.codigo === planItem.codigo)
-              ? { ...i, status: "rascunho", diretoria_id: finalTargetDirId, gerencia_id: effectiveTargetGerId, gerencia: gerenciaDestinoSigla }
+              ? { ...i, status: "rascunho", diretoria_id: finalTargetDirId, gerencia_id: effectiveTargetGerId, gerencia: gerenciaDestinoSigla, observacao: novaObs }
               : i
           );
         });
 
         await queryClient.invalidateQueries({ queryKey: ["solicitacoes"] });
         await queryClient.invalidateQueries({ queryKey: solicitacoesQueryKey });
+        await queryClient.invalidateQueries({ queryKey: ["logs-transferencia-origem"] });
         if (finalTargetDirId) {
           await queryClient.invalidateQueries({ queryKey: ["solicitacoes-diretoria", finalTargetDirId] });
         }
@@ -3921,6 +4024,7 @@ const DiretoriaAprovacao = () => {
           description: `Item transferido para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
         });
       } else {
+        const tagOrigem = `[Transferido da Diretoria ${siglaUpper}]`;
         const servicoItem = item as ServicoItem;
         const servicoId = servicoItem.id;
         const obsAtual = servicoItem.observacao || "";
@@ -6413,6 +6517,9 @@ const DiretoriaAprovacao = () => {
             <PlanTable
               items={ownPaginationData.paginatedItems}
               totalItems={filteredOwnItems.length}
+              diretoriasMap={diretoriaMap}
+              gerenciasMap={globalGerenciaMap}
+              originByItemId={transferOriginByItemId}
               readOnly={isEditarAquisicaoBlocked || isAddPlanoProprioBlocked || isPeriodExpired}
               onUpdateQtdEstimada={handleUpdateQtdEstimadaDiretoria}
               onUpdateUnidade={handleUpdateUnidadeDiretoria}
@@ -6895,14 +7002,26 @@ const DiretoriaAprovacao = () => {
                               </span>
                             )}
                           </p>
+                          {(() => {
+                            const originLabel = formatTransferOriginLabel(
+                              resolveItemTransferOrigin({
+                                id: item.id,
+                                observacao: item.observacao,
+                                diretoriasMap: diretoriaMap,
+                                gerenciasMap: globalGerenciaMap,
+                                originByItemId: transferOriginByItemId,
+                              })
+                            );
+                            return originLabel ? (
+                              <span
+                                className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[11px] font-medium text-white leading-tight mt-0.5 max-w-full truncate"
+                                title={originLabel}
+                              >
+                                {originLabel}
+                              </span>
+                            ) : null;
+                          })()}
                           <p className="text-xs text-muted-foreground">{item.categoria}</p>
-                          {item.observacao && /\[Transferido [^\]]+\]/.test(item.observacao) && (
-                            <div className="mt-1">
-                              <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 gap-1 text-[11px] font-semibold py-0">
-                                🔄 {item.observacao.match(/\[Transferido ([^\]]+)\]/)?.[1] || "Transferido"}
-                              </Badge>
-                            </div>
-                          )}
                         </td>
                         <td className="p-3 text-sm font-medium">
                           {(item.gerencia_id && gerenciaMap[item.gerencia_id] && gerenciaMap[item.gerencia_id] !== "N/A" ? gerenciaMap[item.gerencia_id] : undefined) ||

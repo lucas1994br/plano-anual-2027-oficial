@@ -26,8 +26,15 @@ import {
 } from "@/components/ui/popover.tsx";
 import { SortableTableHead } from "@/components/ui/sortable-table-head.tsx";
 import { useSortableTable } from "@/hooks/useSortableTable.ts";
-import { PlanItem } from "@/types/plan.ts";
+import { Diretoria, Gerencia, PlanItem } from "@/types/plan.ts";
 import { getPrioridadeBadgeVariant } from "@/lib/prioridade.ts";
+import {
+  formatTransferOriginLabel,
+  preserveTransferOriginInObservacao,
+  resolveItemTransferOrigin,
+  stripTransferOriginTags,
+  TransferOriginInfo,
+} from "@/lib/transferOrigin.ts";
 // XLSX is loaded lazily inside the export handler to avoid bundling Node-only deps.
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -47,11 +54,14 @@ interface PlanTableProps {
   selectedItems?: Set<string | number>;
   onToggleSelect?: (id: string | number) => void;
   onToggleSelectAll?: () => void;
+  diretoriasMap?: Record<string, Partial<Diretoria>>;
+  gerenciasMap?: Record<string, Partial<Gerencia>>;
+  originByItemId?: Record<string, TransferOriginInfo>;
 }
 
 import { Checkbox } from "@/components/ui/checkbox.tsx";
 
-export function PlanTable({ items, totalItems, readOnly = false, onUpdateQtdEstimada, onUpdateUnidade: _onUpdateUnidade, onUpdateObservacao, onUpdatePrioridade, onDeleteItem, onEditItem, onTransferItem, valorTotal, selectedItems, onToggleSelect, onToggleSelectAll }: PlanTableProps) {
+export function PlanTable({ items, totalItems, readOnly = false, onUpdateQtdEstimada, onUpdateUnidade: _onUpdateUnidade, onUpdateObservacao, onUpdatePrioridade, onDeleteItem, onEditItem, onTransferItem, valorTotal, selectedItems, onToggleSelect, onToggleSelectAll, diretoriasMap, gerenciasMap, originByItemId }: PlanTableProps) {
   const [editingCodigo, setEditingCodigo] = useState<number | null>(null);
   const [editValue, setEditValue] = useState<string>("");
   const _editInputRef = useRef<HTMLInputElement | null>(null);
@@ -86,13 +96,15 @@ export function PlanTable({ items, totalItems, readOnly = false, onUpdateQtdEsti
 
 
   const handleOpenObservacao = (item: PlanItem) => {
-    setObservacaoText(item.observacao || "");
+    setObservacaoText(stripTransferOriginTags(item.observacao));
     setObservacaoOpen(item.codigo);
   };
 
   const handleSaveObservacao = () => {
     if (observacaoOpen !== null) {
-      onUpdateObservacao(observacaoOpen, observacaoText);
+      const targetItem = items.find((i) => i.codigo === observacaoOpen);
+      const merged = preserveTransferOriginInObservacao(targetItem?.observacao, observacaoText);
+      onUpdateObservacao(observacaoOpen, merged);
       setObservacaoOpen(null);
     }
   };
@@ -338,6 +350,25 @@ export function PlanTable({ items, totalItems, readOnly = false, onUpdateQtdEsti
                           </span>
                         )}
                       </p>
+                      {(() => {
+                        const originLabel = formatTransferOriginLabel(
+                          resolveItemTransferOrigin({
+                            id: item.id,
+                            observacao: item.observacao,
+                            diretoriasMap,
+                            gerenciasMap,
+                            originByItemId,
+                          })
+                        );
+                        return originLabel ? (
+                          <span
+                            className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[11px] font-medium text-white leading-tight mt-0.5 max-w-full truncate"
+                            title={originLabel}
+                          >
+                            {originLabel}
+                          </span>
+                        ) : null;
+                      })()}
                       <p className="text-xs text-primary">{item.categoria}</p>
                       {item.diretoriaOrcamentariaSigla && (
                         <p className="text-xs text-amber-700 mt-1">
@@ -349,19 +380,10 @@ export function PlanTable({ items, totalItems, readOnly = false, onUpdateQtdEsti
                           Item será analisado pela diretoria orçamentária {item.diretoriaOrcamentariaSigla}.
                         </p>
                       )}
-                      {item.observacao && (
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          {/\[Transferido [^\]]+\]/.test(item.observacao) && (
-                            <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 gap-1 text-[11px] font-semibold py-0">
-                              🔄 {item.observacao.match(/\[Transferido ([^\]]+)\]/)?.[1] || "Transferido"}
-                            </Badge>
-                          )}
-                          {item.observacao.replace(/\[Transferido [^\]]+\]\s*/g, "").trim() && (
-                            <p className="text-xs text-success flex items-center gap-1">
-                              💬 {item.observacao.replace(/\[Transferido [^\]]+\]\s*/g, "").trim()}
-                            </p>
-                          )}
-                        </div>
+                      {stripTransferOriginTags(item.observacao) && (
+                        <p className="text-xs text-success flex items-center gap-1 mt-1">
+                          💬 {stripTransferOriginTags(item.observacao)}
+                        </p>
                       )}
                     </div>
                   </TableCell>

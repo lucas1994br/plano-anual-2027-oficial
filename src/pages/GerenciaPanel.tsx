@@ -67,9 +67,18 @@ import {
     getServicosCatalogo,
     createSolicitacao,
     deleteServicoCatalogo,
+    getLogsAtividades,
+    getTodasGerencias,
     parseSafeNumber,
     formatCurrency
   } from "@/lib/services";
+  import {
+    buildTransferOriginMapFromLogs,
+    formatTransferOriginLabel,
+    preserveTransferOriginInObservacao,
+    resolveItemTransferOrigin,
+    stripTransferOriginTags,
+  } from "@/lib/transferOrigin";
   import { getBudgetOwnerDiretoriaId, getGerenciaBudget, getDiretoriaBudget, loadAdminBudgetConfig } from "@/lib/adminBudgetConfig";
   import { getPrioridadeBadgeVariant } from "@/lib/prioridade";
   import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -167,6 +176,33 @@ import {
     diretoriaId: diretoria?.id,
     perfil: "gerencia",
   });
+
+  const { data: logsAtividades = [] } = useQuery({
+    queryKey: ["logs-transferencia-origem"],
+    queryFn: getLogsAtividades,
+    enabled: !!authenticated,
+    staleTime: 60 * 1000,
+  });
+
+  const { data: todasGerenciasData = [] } = useQuery({
+    queryKey: ["todas-gerencias-origem"],
+    queryFn: getTodasGerencias,
+    enabled: !!authenticated,
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const globalGerenciaMap = useMemo(() => {
+    const map: Record<string, Partial<Gerencia>> = {};
+    (todasGerenciasData as any[]).forEach((g) => {
+      if (g?.id) map[String(g.id)] = g;
+    });
+    return map;
+  }, [todasGerenciasData]);
+
+  const transferOriginByItemId = useMemo(
+    () => buildTransferOriginMapFromLogs(logsAtividades, diretoriaMap, globalGerenciaMap),
+    [logsAtividades, diretoriaMap, globalGerenciaMap]
+  );
 
   const isSendAquisicaoBlocked = isBlocked("aquisicao", "enviar_solicitacao") || isBlocked("todos", "enviar_solicitacao");
   const isAddAquisicaoBlocked = isBlocked("aquisicao", "adicionar_item") || isBlocked("todos", "adicionar_item");
@@ -570,12 +606,13 @@ import {
       return;
     }
     const item = items.find(i => i.codigo === codigo);
+    const safeObservacao = preserveTransferOriginInObservacao(item?.observacao, observacao);
     if (item && item.id) {
       if (item.status !== "rascunho" && item.status !== "rejeitado") return;
-      patchSolicitacaoInCache(item.id, { observacao });
-      await ensureSolicitacao(item.codigo, { observacao });
+      patchSolicitacaoInCache(item.id, { observacao: safeObservacao });
+      await ensureSolicitacao(item.codigo, { observacao: safeObservacao });
     } else if (item) {
-      await ensureSolicitacao(item.codigo, { observacao });
+      await ensureSolicitacao(item.codigo, { observacao: safeObservacao });
     }
   };
 
@@ -3031,9 +3068,28 @@ import {
                         <td className="p-3 text-sm font-mono text-primary">{item.codigo}</td>
                         <td className="p-3 text-sm max-w-md" title={item.descricao}>
                           <p className="font-medium line-clamp-2">{item.descricao}</p>
+                          {(() => {
+                            const originLabel = formatTransferOriginLabel(
+                              resolveItemTransferOrigin({
+                                id: item.id,
+                                observacao: item.observacao,
+                                diretoriasMap: diretoriaMap,
+                                gerenciasMap: globalGerenciaMap,
+                                originByItemId: transferOriginByItemId,
+                              })
+                            );
+                            return originLabel ? (
+                              <span
+                                className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[11px] font-medium text-white leading-tight mt-0.5 max-w-full truncate"
+                                title={originLabel}
+                              >
+                                {originLabel}
+                              </span>
+                            ) : null;
+                          })()}
                           <p className="text-xs text-primary">{item.categoria}</p>
-                          {item.observacao && (
-                            <p className="text-xs text-success mt-1">💬 {item.observacao}</p>
+                          {stripTransferOriginTags(item.observacao) && (
+                            <p className="text-xs text-success mt-1">💬 {stripTransferOriginTags(item.observacao)}</p>
                           )}
                         </td>
                         <td className="p-3 text-center">
