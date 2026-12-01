@@ -3,6 +3,7 @@ import { supabase } from "./supabaseClient.ts";
 export { supabase };
 import * as gs from "./googleSheetsClient.ts";
 import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, TransferOriginType } from "./transferOrigin.ts";
+import { isNovoServicoRecord } from "./categoriaAdmin.ts";
 
 function normalizePeriodo(p: any) {
   if (!p) return p;
@@ -6265,6 +6266,643 @@ export async function desfazerTransferenciaAquisicao(params: {
   return { count: totalRestaurados, restoredToDiretoria: finalSourceDirId };
 }
 
+export async function updateAquisicaoCategoriaBulk(params: {
+  sourceCategories?: string[];
+  itemIds?: string[];
+  codigos?: number[];
+  targetCategoria: string;
+}): Promise<{ catalogUpdated: number; solicitacoesUpdated: number }> {
+  const targetCategoria = String(params.targetCategoria || "").trim();
+  if (!targetCategoria) {
+    throw new Error("Informe a nova categoria de destino.");
+  }
+
+  const sourceSet = new Set(
+    (params.sourceCategories || []).map((c) => String(c || "").trim()).filter(Boolean)
+  );
+  const idSet = new Set((params.itemIds || []).map((id) => String(id).trim()).filter(Boolean));
+  const codigoSet = new Set(
+    (params.codigos || []).map((c) => Number(c)).filter((c) => !Number.isNaN(c) && c > 0)
+  );
+
+  if (sourceSet.size === 0 && idSet.size === 0 && codigoSet.size === 0) {
+    throw new Error("Selecione ao menos uma categoria ou item para alterar.");
+  }
+
+  let catalogUpdated = 0;
+  let solicitacoesUpdated = 0;
+
+  if (gs.isGoogleSheetsActive()) {
+    const [allCatalog, allSols] = await Promise.all([
+      gs.gsGetItensCatalogo().catch(() => []),
+      gs.gsGetSolicitacoes({}).catch(() => []),
+    ]);
+
+    const matchedCatalog = (allCatalog || []).filter((item: any) => {
+      if (idSet.size > 0 && item?.id && idSet.has(String(item.id))) return true;
+      if (codigoSet.size > 0 && item?.codigo && codigoSet.has(Number(item.codigo))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(item?.categoria || "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemIds = new Set(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
+    const matchedCodigos = new Set(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0));
+
+    const matchedSols = (allSols || []).filter((sol: any) => {
+      if (sol?.item_id && (idSet.has(String(sol.item_id)) || matchedItemIds.has(String(sol.item_id)))) return true;
+      if (sol?.codigo && (codigoSet.has(Number(sol.codigo)) || matchedCodigos.has(Number(sol.codigo)))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(sol?.categoria || "").trim())) return true;
+      return false;
+    });
+
+    const now = new Date().toISOString();
+    const ops: Promise<any>[] = [];
+
+    if (matchedCatalog.length > 0) {
+      ops.push(
+        gs.gsUpdateItensCatalogoBulk(
+          matchedCatalog.map((i: any) => ({ id: i.id, codigo: i.codigo, categoria: targetCategoria, updated_at: now }))
+        )
+      );
+      catalogUpdated = matchedCatalog.length;
+    }
+
+    if (matchedSols.length > 0) {
+      ops.push(
+        gs.gsUpdateSolicitacoesBulkData(
+          matchedSols.map((s: any) => ({ id: s.id, categoria: targetCategoria, updated_at: now }))
+        )
+      );
+      solicitacoesUpdated = matchedSols.length;
+    }
+
+    await Promise.all(ops);
+  } else {
+    const { data: allCatalog } = await supabase
+      .from("itens_catalogo")
+      .select("id, codigo, categoria");
+
+    const matchedCatalog = (allCatalog || []).filter((item: any) => {
+      if (idSet.size > 0 && item?.id && idSet.has(String(item.id))) return true;
+      if (codigoSet.size > 0 && item?.codigo && codigoSet.has(Number(item.codigo))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(item?.categoria || "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemIds = matchedCatalog.map((i: any) => String(i.id)).filter(Boolean);
+    const matchedCodigos = matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0);
+
+    if (matchedItemIds.length > 0) {
+      for (let i = 0; i < matchedItemIds.length; i += 200) {
+        const chunk = matchedItemIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("itens_catalogo")
+          .update({ categoria: targetCategoria })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      catalogUpdated = matchedItemIds.length;
+    }
+
+    const allSolsToUpdate = new Set<string>();
+    const allItemIdsForSols = Array.from(new Set([...Array.from(idSet), ...matchedItemIds]));
+    const allCodigosForSols = Array.from(new Set([...Array.from(codigoSet), ...matchedCodigos]));
+
+    if (allItemIdsForSols.length > 0) {
+      for (let i = 0; i < allItemIdsForSols.length; i += 200) {
+        const chunk = allItemIdsForSols.slice(i, i + 200);
+        const { data } = await supabase.from("solicitacoes").select("id").in("item_id", chunk);
+        (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+      }
+    }
+
+    if (allCodigosForSols.length > 0) {
+      for (let i = 0; i < allCodigosForSols.length; i += 200) {
+        const chunk = allCodigosForSols.slice(i, i + 200);
+        const { data } = await supabase.from("solicitacoes").select("id").in("codigo", chunk);
+        (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+      }
+    }
+
+    if (sourceSet.size > 0) {
+      const { data } = await supabase
+        .from("solicitacoes")
+        .select("id")
+        .in("categoria", Array.from(sourceSet));
+      (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+    }
+
+    const solIds = Array.from(allSolsToUpdate);
+    if (solIds.length > 0) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < solIds.length; i += 200) {
+        const chunk = solIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("solicitacoes")
+          .update({ categoria: targetCategoria, updated_at: now })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      solicitacoesUpdated = solIds.length;
+    }
+
+    if (sourceSet.size > 0) {
+      try {
+        const { data: existingTargetRule } = await supabase
+          .from("categoria_diretoria_orcamentaria")
+          .select("id")
+          .eq("categoria", targetCategoria)
+          .maybeSingle();
+
+        if (!existingTargetRule) {
+          const { data: sourceRules } = await supabase
+            .from("categoria_diretoria_orcamentaria")
+            .select("id")
+            .in("categoria", Array.from(sourceSet))
+            .limit(1);
+
+          if (sourceRules && sourceRules.length > 0) {
+            await supabase
+              .from("categoria_diretoria_orcamentaria")
+              .update({ categoria: targetCategoria })
+              .eq("id", sourceRules[0].id);
+          }
+        }
+      } catch (ruleErr) {
+        console.warn("Aviso ao atualizar regra orçamentária da categoria:", ruleErr);
+      }
+    }
+  }
+
+  memoryCatalogList = null;
+  memoryCatalogById.clear();
+  memoryCatalogByCode.clear();
+
+  await registrarLogAtividade("EDITAR", "itens_catalogo", targetCategoria, {
+    acao: "padronizar_categoria_aquisicao",
+    sourceCategories: Array.from(sourceSet),
+    targetCategoria,
+    catalogUpdated,
+    solicitacoesUpdated,
+  }).catch((e) => console.warn("Erro ao registrar log de categoria aquisição:", e));
+
+  return { catalogUpdated, solicitacoesUpdated };
+}
+
+export async function updateServicosCategoriaBulk(params: {
+  scope: "existentes" | "novos";
+  sourceCategories?: string[];
+  servicoIds?: string[];
+  itemNumbers?: number[];
+  targetCategoria: string;
+}): Promise<{ catalogUpdated: number; servicosUpdated: number }> {
+  const targetCategoria = String(params.targetCategoria || "").trim();
+  if (!targetCategoria) {
+    throw new Error("Informe a nova categoria de destino.");
+  }
+
+  const expectNovo = params.scope === "novos";
+  const sourceSet = new Set(
+    (params.sourceCategories || []).map((c) => String(c || "").trim()).filter(Boolean)
+  );
+  const idSet = new Set((params.servicoIds || []).map((id) => String(id).trim()).filter(Boolean));
+  const itemNumSet = new Set(
+    (params.itemNumbers || []).map((n) => Number(n)).filter((n) => !Number.isNaN(n))
+  );
+
+  if (sourceSet.size === 0 && idSet.size === 0 && itemNumSet.size === 0) {
+    throw new Error("Selecione ao menos uma categoria ou serviço para alterar.");
+  }
+
+  let catalogUpdated = 0;
+  let servicosUpdated = 0;
+
+  if (gs.isGoogleSheetsActive()) {
+    const [allCat, allServs] = await Promise.all([
+      gs.gsGetServicosCatalogo().catch(() => []),
+      gs.gsGetServicos({}).catch(() => []),
+    ]);
+
+    const matchedCatalog = (allCat || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (itemNumSet.size > 0 && s?.item !== undefined && itemNumSet.has(Number(s.item))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.tipo_contratacao ?? s?.tipoContratacao ?? "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemNums = new Set(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    );
+
+    const matchedServs = (allServs || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (s?.item !== undefined && (itemNumSet.has(Number(s.item)) || matchedItemNums.has(Number(s.item)))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.tipo_contratacao ?? s?.tipoContratacao ?? "").trim())) return true;
+      return false;
+    });
+
+    const now = new Date().toISOString();
+    const ops: Promise<any>[] = [];
+
+    if (matchedCatalog.length > 0) {
+      ops.push(
+        gs.gsUpdateServicosCatalogoBulk(
+          matchedCatalog.map((s: any) => ({ id: s.id, item: s.item, tipo_contratacao: targetCategoria, updated_at: now }))
+        )
+      );
+      catalogUpdated = matchedCatalog.length;
+    }
+
+    if (matchedServs.length > 0) {
+      ops.push(
+        gs.gsUpdateServicosBulkData(
+          matchedServs.map((s: any) => ({ id: s.id, tipo_contratacao: targetCategoria, updated_at: now }))
+        )
+      );
+      servicosUpdated = matchedServs.length;
+    }
+
+    await Promise.all(ops);
+  } else {
+    const [{ data: allCat }, { data: allServs }] = await Promise.all([
+      supabase.from("servicos_catalogo").select("id, item, tipo_contratacao"),
+      supabase.from("servicos").select("id, item, tipo_contratacao"),
+    ]);
+
+    const matchedCatalog = (allCat || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (itemNumSet.size > 0 && s?.item !== undefined && itemNumSet.has(Number(s.item))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.tipo_contratacao || "").trim())) return true;
+      return false;
+    });
+
+    const matchedCatIds = matchedCatalog.map((s: any) => String(s.id)).filter(Boolean);
+    const matchedItemNums = new Set(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    );
+
+    if (matchedCatIds.length > 0) {
+      for (let i = 0; i < matchedCatIds.length; i += 200) {
+        const chunk = matchedCatIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("servicos_catalogo")
+          .update({ tipo_contratacao: targetCategoria })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      catalogUpdated = matchedCatIds.length;
+    }
+
+    const matchedServIds = (allServs || [])
+      .filter((s: any) => {
+        if (isNovoServicoRecord(s) !== expectNovo) return false;
+        if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+        if (s?.item !== undefined && (itemNumSet.has(Number(s.item)) || matchedItemNums.has(Number(s.item)))) return true;
+        if (sourceSet.size > 0 && sourceSet.has(String(s?.tipo_contratacao || "").trim())) return true;
+        return false;
+      })
+      .map((s: any) => String(s.id))
+      .filter(Boolean);
+
+    if (matchedServIds.length > 0) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < matchedServIds.length; i += 200) {
+        const chunk = matchedServIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("servicos")
+          .update({ tipo_contratacao: targetCategoria, updated_at: now })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      servicosUpdated = matchedServIds.length;
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("servicos_catalogo_updated"));
+    localStorage.setItem("servicos_catalogo_last_updated", Date.now().toString());
+  }
+
+  await registrarLogAtividade("EDITAR", "servicos_catalogo", targetCategoria, {
+    acao: "padronizar_categoria_servicos",
+    scope: params.scope,
+    sourceCategories: Array.from(sourceSet),
+    targetCategoria,
+    catalogUpdated,
+    servicosUpdated,
+  }).catch((e) => console.warn("Erro ao registrar log de categoria serviços:", e));
+
+  return { catalogUpdated, servicosUpdated };
+}
+
+export async function updateAquisicaoUnidadeBulk(params: {
+  sourceUnidades?: string[];
+  itemIds?: string[];
+  codigos?: number[];
+  targetUnidade: string;
+}): Promise<{ catalogUpdated: number; solicitacoesUpdated: number }> {
+  const targetUnidade = String(params.targetUnidade || "").trim();
+  if (!targetUnidade) {
+    throw new Error("Informe a nova unidade de destino.");
+  }
+
+  const sourceSet = new Set(
+    (params.sourceUnidades || []).map((u) => String(u || "").trim()).filter(Boolean)
+  );
+  const idSet = new Set((params.itemIds || []).map((id) => String(id).trim()).filter(Boolean));
+  const codigoSet = new Set(
+    (params.codigos || []).map((c) => Number(c)).filter((c) => !Number.isNaN(c) && c > 0)
+  );
+
+  if (sourceSet.size === 0 && idSet.size === 0 && codigoSet.size === 0) {
+    throw new Error("Selecione ao menos uma unidade ou item para alterar.");
+  }
+
+  let catalogUpdated = 0;
+  let solicitacoesUpdated = 0;
+
+  if (gs.isGoogleSheetsActive()) {
+    const [allCatalog, allSols] = await Promise.all([
+      gs.gsGetItensCatalogo().catch(() => []),
+      gs.gsGetSolicitacoes({}).catch(() => []),
+    ]);
+
+    const matchedCatalog = (allCatalog || []).filter((item: any) => {
+      if (idSet.size > 0 && item?.id && idSet.has(String(item.id))) return true;
+      if (codigoSet.size > 0 && item?.codigo && codigoSet.has(Number(item.codigo))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(item?.unidade || "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemIds = new Set(matchedCatalog.map((i: any) => String(i.id || "")).filter(Boolean));
+    const matchedCodigos = new Set(matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0));
+
+    const matchedSols = (allSols || []).filter((sol: any) => {
+      if (sol?.item_id && (idSet.has(String(sol.item_id)) || matchedItemIds.has(String(sol.item_id)))) return true;
+      if (sol?.codigo && (codigoSet.has(Number(sol.codigo)) || matchedCodigos.has(Number(sol.codigo)))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(sol?.unidade || "").trim())) return true;
+      return false;
+    });
+
+    const now = new Date().toISOString();
+    const ops: Promise<any>[] = [];
+
+    if (matchedCatalog.length > 0) {
+      ops.push(
+        gs.gsUpdateItensCatalogoBulk(
+          matchedCatalog.map((i: any) => ({ id: i.id, codigo: i.codigo, unidade: targetUnidade, updated_at: now }))
+        )
+      );
+      catalogUpdated = matchedCatalog.length;
+    }
+
+    if (matchedSols.length > 0) {
+      ops.push(
+        gs.gsUpdateSolicitacoesBulkData(
+          matchedSols.map((s: any) => ({ id: s.id, unidade: targetUnidade, updated_at: now }))
+        )
+      );
+      solicitacoesUpdated = matchedSols.length;
+    }
+
+    await Promise.all(ops);
+  } else {
+    const { data: allCatalog } = await supabase
+      .from("itens_catalogo")
+      .select("id, codigo, unidade");
+
+    const matchedCatalog = (allCatalog || []).filter((item: any) => {
+      if (idSet.size > 0 && item?.id && idSet.has(String(item.id))) return true;
+      if (codigoSet.size > 0 && item?.codigo && codigoSet.has(Number(item.codigo))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(item?.unidade || "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemIds = matchedCatalog.map((i: any) => String(i.id)).filter(Boolean);
+    const matchedCodigos = matchedCatalog.map((i: any) => Number(i.codigo)).filter((c) => !Number.isNaN(c) && c > 0);
+
+    if (matchedItemIds.length > 0) {
+      for (let i = 0; i < matchedItemIds.length; i += 200) {
+        const chunk = matchedItemIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("itens_catalogo")
+          .update({ unidade: targetUnidade })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      catalogUpdated = matchedItemIds.length;
+    }
+
+    const allSolsToUpdate = new Set<string>();
+    const allItemIdsForSols = Array.from(new Set([...Array.from(idSet), ...matchedItemIds]));
+    const allCodigosForSols = Array.from(new Set([...Array.from(codigoSet), ...matchedCodigos]));
+
+    if (allItemIdsForSols.length > 0) {
+      for (let i = 0; i < allItemIdsForSols.length; i += 200) {
+        const chunk = allItemIdsForSols.slice(i, i + 200);
+        const { data } = await supabase.from("solicitacoes").select("id").in("item_id", chunk);
+        (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+      }
+    }
+
+    if (allCodigosForSols.length > 0) {
+      for (let i = 0; i < allCodigosForSols.length; i += 200) {
+        const chunk = allCodigosForSols.slice(i, i + 200);
+        const { data } = await supabase.from("solicitacoes").select("id").in("codigo", chunk);
+        (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+      }
+    }
+
+    if (sourceSet.size > 0) {
+      const { data } = await supabase
+        .from("solicitacoes")
+        .select("id")
+        .in("unidade", Array.from(sourceSet));
+      (data || []).forEach((r: any) => r?.id && allSolsToUpdate.add(String(r.id)));
+    }
+
+    const solIds = Array.from(allSolsToUpdate);
+    if (solIds.length > 0) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < solIds.length; i += 200) {
+        const chunk = solIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("solicitacoes")
+          .update({ unidade: targetUnidade, updated_at: now })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      solicitacoesUpdated = solIds.length;
+    }
+  }
+
+  memoryCatalogList = null;
+  memoryCatalogById.clear();
+  memoryCatalogByCode.clear();
+
+  await registrarLogAtividade("EDITAR", "itens_catalogo", targetUnidade, {
+    acao: "padronizar_unidade_aquisicao",
+    sourceUnidades: Array.from(sourceSet),
+    targetUnidade,
+    catalogUpdated,
+    solicitacoesUpdated,
+  }).catch((e) => console.warn("Erro ao registrar log de unidade aquisição:", e));
+
+  return { catalogUpdated, solicitacoesUpdated };
+}
+
+export async function updateServicosUnidadeBulk(params: {
+  scope: "existentes" | "novos";
+  sourceUnidades?: string[];
+  servicoIds?: string[];
+  itemNumbers?: number[];
+  targetUnidade: string;
+}): Promise<{ catalogUpdated: number; servicosUpdated: number }> {
+  const targetUnidade = String(params.targetUnidade || "").trim();
+  if (!targetUnidade) {
+    throw new Error("Informe a nova unidade de destino.");
+  }
+
+  const expectNovo = params.scope === "novos";
+  const sourceSet = new Set(
+    (params.sourceUnidades || []).map((u) => String(u || "").trim()).filter(Boolean)
+  );
+  const idSet = new Set((params.servicoIds || []).map((id) => String(id).trim()).filter(Boolean));
+  const itemNumSet = new Set(
+    (params.itemNumbers || []).map((n) => Number(n)).filter((n) => !Number.isNaN(n))
+  );
+
+  if (sourceSet.size === 0 && idSet.size === 0 && itemNumSet.size === 0) {
+    throw new Error("Selecione ao menos uma unidade ou serviço para alterar.");
+  }
+
+  let catalogUpdated = 0;
+  let servicosUpdated = 0;
+
+  if (gs.isGoogleSheetsActive()) {
+    const [allCat, allServs] = await Promise.all([
+      gs.gsGetServicosCatalogo().catch(() => []),
+      gs.gsGetServicos({}).catch(() => []),
+    ]);
+
+    const matchedCatalog = (allCat || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (itemNumSet.size > 0 && s?.item !== undefined && itemNumSet.has(Number(s.item))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.unidade_demandante ?? s?.unidadeDemandante ?? "").trim())) return true;
+      return false;
+    });
+
+    const matchedItemNums = new Set(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    );
+
+    const matchedServs = (allServs || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (s?.item !== undefined && (itemNumSet.has(Number(s.item)) || matchedItemNums.has(Number(s.item)))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.unidade_demandante ?? s?.unidadeDemandante ?? "").trim())) return true;
+      return false;
+    });
+
+    const now = new Date().toISOString();
+    const ops: Promise<any>[] = [];
+
+    if (matchedCatalog.length > 0) {
+      ops.push(
+        gs.gsUpdateServicosCatalogoBulk(
+          matchedCatalog.map((s: any) => ({ id: s.id, item: s.item, unidade_demandante: targetUnidade, updated_at: now }))
+        )
+      );
+      catalogUpdated = matchedCatalog.length;
+    }
+
+    if (matchedServs.length > 0) {
+      ops.push(
+        gs.gsUpdateServicosBulkData(
+          matchedServs.map((s: any) => ({ id: s.id, unidade_demandante: targetUnidade, updated_at: now }))
+        )
+      );
+      servicosUpdated = matchedServs.length;
+    }
+
+    await Promise.all(ops);
+  } else {
+    const [{ data: allCat }, { data: allServs }] = await Promise.all([
+      supabase.from("servicos_catalogo").select("id, item, tipo_contratacao, unidade_demandante"),
+      supabase.from("servicos").select("id, item, tipo_contratacao, unidade_demandante"),
+    ]);
+
+    const matchedCatalog = (allCat || []).filter((s: any) => {
+      if (isNovoServicoRecord(s) !== expectNovo) return false;
+      if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+      if (itemNumSet.size > 0 && s?.item !== undefined && itemNumSet.has(Number(s.item))) return true;
+      if (sourceSet.size > 0 && sourceSet.has(String(s?.unidade_demandante || "").trim())) return true;
+      return false;
+    });
+
+    const matchedCatIds = matchedCatalog.map((s: any) => String(s.id)).filter(Boolean);
+    const matchedItemNums = new Set(
+      matchedCatalog.map((s: any) => Number(s.item)).filter((n) => !Number.isNaN(n))
+    );
+
+    if (matchedCatIds.length > 0) {
+      for (let i = 0; i < matchedCatIds.length; i += 200) {
+        const chunk = matchedCatIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("servicos_catalogo")
+          .update({ unidade_demandante: targetUnidade })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      catalogUpdated = matchedCatIds.length;
+    }
+
+    const matchedServIds = (allServs || [])
+      .filter((s: any) => {
+        if (isNovoServicoRecord(s) !== expectNovo) return false;
+        if (idSet.size > 0 && s?.id && idSet.has(String(s.id))) return true;
+        if (s?.item !== undefined && (itemNumSet.has(Number(s.item)) || matchedItemNums.has(Number(s.item)))) return true;
+        if (sourceSet.size > 0 && sourceSet.has(String(s?.unidade_demandante || "").trim())) return true;
+        return false;
+      })
+      .map((s: any) => String(s.id))
+      .filter(Boolean);
+
+    if (matchedServIds.length > 0) {
+      const now = new Date().toISOString();
+      for (let i = 0; i < matchedServIds.length; i += 200) {
+        const chunk = matchedServIds.slice(i, i + 200);
+        const { error } = await supabase
+          .from("servicos")
+          .update({ unidade_demandante: targetUnidade, updated_at: now })
+          .in("id", chunk);
+        if (error) throw error;
+      }
+      servicosUpdated = matchedServIds.length;
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("servicos_catalogo_updated"));
+    localStorage.setItem("servicos_catalogo_last_updated", Date.now().toString());
+  }
+
+  await registrarLogAtividade("EDITAR", "servicos_catalogo", targetUnidade, {
+    acao: "padronizar_unidade_servicos",
+    scope: params.scope,
+    sourceUnidades: Array.from(sourceSet),
+    targetUnidade,
+    catalogUpdated,
+    servicosUpdated,
+  }).catch((e) => console.warn("Erro ao registrar log de unidade serviços:", e));
+
+  return { catalogUpdated, servicosUpdated };
+}
+
 export async function desfazerTransferenciaServicos(params: {
   logId?: string;
   contratos?: string[];
@@ -6613,4 +7251,3 @@ export async function desfazerTransferenciaServicos(params: {
 
   return { count: totalRestaurados, restoredToDiretoria: finalSourceDirId };
 }
-

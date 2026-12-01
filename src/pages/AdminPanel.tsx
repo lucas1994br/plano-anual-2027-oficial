@@ -21,6 +21,7 @@ import { AccessCodeScreen } from "../components/ui/AccessCodeScreen.tsx";
 import { AdminBudgetControl } from "../components/features/admin/AdminBudgetControl.tsx";
 import { AdminCatalogItemControl } from "../components/features/admin/AdminCatalogItemControl.tsx";
 import { AdminServicosControl } from "../components/features/admin/AdminServicosControl.tsx";
+import { AdminCategoriaControl } from "../components/features/admin/AdminCategoriaControl.tsx";
 import { AdminLogsAtividades } from "../components/features/admin/AdminLogsAtividades.tsx";
 import { AdminLogsOrcamentarios } from "../components/features/admin/AdminLogsOrcamentarios.tsx";
 import { AdminImportCsv } from "../components/features/admin/AdminImportCsv.tsx";
@@ -252,6 +253,7 @@ const AdminPanel = () => {
               <TabsTrigger value="orcamento" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Orçamentos</TabsTrigger>
               <TabsTrigger value="catalogo" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Aquisição</TabsTrigger>
               <TabsTrigger value="servicos" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Serviços</TabsTrigger>
+              <TabsTrigger value="categoria" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Categoria</TabsTrigger>
               <TabsTrigger value="importar-csv" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Importar dados</TabsTrigger>
               <TabsTrigger value="logs" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Logs de Atividades</TabsTrigger>
               <TabsTrigger value="logs-orcamentarios" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Trilha Financeira</TabsTrigger>
@@ -516,6 +518,10 @@ const AdminPanel = () => {
 
             <TabsContent value="servicos">
               <AdminServicosControl />
+            </TabsContent>
+
+            <TabsContent value="categoria">
+              <AdminCategoriaControl />
             </TabsContent>
 
             <TabsContent value="importar-csv">
