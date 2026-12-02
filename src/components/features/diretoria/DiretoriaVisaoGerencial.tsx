@@ -934,13 +934,38 @@ export function DiretoriaVisaoGerencial({
       const gSigla = selectedGerenciaDetail.sigla || "";
       const gNome = selectedGerenciaDetail.nome || "";
 
-      // 1. Aba Aquisições
-      const aquisicoes = selectedGerenciaDetail.aquisicaoItems || [];
+      const getOriginExportText = (item: any) => {
+        const transferLabel = formatTransferOriginLabel(
+          resolveItemTransferOrigin({
+            id: item.id,
+            observacao: item.observacao,
+            diretoriaOrigemId: item.diretoria_origem_id,
+            diretoriasMap,
+            gerenciasMap,
+            originByItemId,
+          })
+        );
+        if (transferLabel) return transferLabel;
+        const kind = classifySolicitacaoOrigin({
+          item,
+          currentDiretoriaId: diretoria?.id,
+          currentDiretoriaSigla: siglaUpper,
+          diretoriasMap,
+          gerenciasMap,
+          originByItemId,
+          createdItemIds,
+        });
+        return kind === "NATIVO" ? "Origem: Nativo" : "-";
+      };
+
+      // 1. Aba Aquisições (respeitando filtro de origem e busca selecionados)
+      const aquisicoes = filteredModalAquisicoes;
       const aqHeaders = [
         "Gerência",
         "ID_DIRETORIA",
         "Código",
         "Descrição do Item",
+        "Origem",
         "Categoria",
         "Unidade",
         "Quantidade",
@@ -956,6 +981,7 @@ export function DiretoriaVisaoGerencial({
         i.diretoria || siglaUpper,
         i.codigo,
         i.descricao,
+        getOriginExportText(i),
         i.categoria,
         i.unidade,
         i.qtdEstimada,
@@ -963,7 +989,7 @@ export function DiretoriaVisaoGerencial({
         i.valorTotal || i.qtdEstimada * i.valorUnitario,
         i.prioridade || "-",
         i.status || "rascunho",
-        i.observacao || "",
+        stripTransferOriginTags(i.observacao) || "",
         i.justificativaRejeicao || "",
       ]);
       const totalQtdAq = aquisicoes.reduce((acc: number, cur: any) => acc + (cur.qtdEstimada || 0), 0);
@@ -975,6 +1001,7 @@ export function DiretoriaVisaoGerencial({
         "TOTAL",
         "",
         `${aquisicoes.length} item(ns)`,
+        "",
         "",
         "",
         "",
@@ -1000,6 +1027,7 @@ export function DiretoriaVisaoGerencial({
         { wch: 16 },
         { wch: 12 },
         { wch: 45 },
+        { wch: 24 },
         { wch: 25 },
         { wch: 10 },
         { wch: 14 },
@@ -1233,6 +1261,36 @@ export function DiretoriaVisaoGerencial({
       const doc = new jsPDF({ orientation: "landscape", format: "a4" });
       const gSigla = selectedGerenciaDetail.sigla || "";
       const gNome = selectedGerenciaDetail.nome || "";
+      const originFilterLabel =
+        detailOriginFilter === "transferidos"
+          ? "Transferidos"
+          : detailOriginFilter === "nativos"
+          ? "Nativos"
+          : "Todos";
+
+      const getOriginExportText = (item: any) => {
+        const transferLabel = formatTransferOriginLabel(
+          resolveItemTransferOrigin({
+            id: item.id,
+            observacao: item.observacao,
+            diretoriaOrigemId: item.diretoria_origem_id,
+            diretoriasMap,
+            gerenciasMap,
+            originByItemId,
+          })
+        );
+        if (transferLabel) return transferLabel;
+        const kind = classifySolicitacaoOrigin({
+          item,
+          currentDiretoriaId: diretoria?.id,
+          currentDiretoriaSigla: siglaUpper,
+          diretoriasMap,
+          gerenciasMap,
+          originByItemId,
+          createdItemIds,
+        });
+        return kind === "NATIVO" ? "Origem: Nativo" : "-";
+      };
 
       // Cabeçalho Principal
       doc.setFontSize(14);
@@ -1242,16 +1300,22 @@ export function DiretoriaVisaoGerencial({
       doc.setFontSize(8.5);
       doc.setTextColor(100, 116, 139);
       doc.text(
-        `Plano Anual 2027 | Diretoria ${siglaUpper} | Gerado em: ${new Date().toLocaleString("pt-BR")}`,
+        `Plano Anual 2027 | Diretoria ${siglaUpper} | Filtro Aquisições: ${originFilterLabel} | Gerado em: ${new Date().toLocaleString("pt-BR")}`,
         14,
         20
+      );
+
+      const aquisicoes = filteredModalAquisicoes;
+      const totalValAqFiltered = aquisicoes.reduce(
+        (acc: number, cur: any) => acc + (cur.valorTotal || cur.qtdEstimada * cur.valorUnitario || 0),
+        0
       );
 
       // Linha de Resumo
       doc.setFontSize(8);
       doc.setTextColor(30, 41, 59);
       doc.text(
-        `Total de Solicitações: ${selectedGerenciaDetail.totalSolicitacoes || 0}  |  Aquisições: ${selectedGerenciaDetail.aquisicaoItems?.length || 0} itens (${formatCurrency(selectedGerenciaDetail.valorAquisicao || 0)})  |  Serv. Existentes: ${selectedGerenciaDetail.servicosExistentes?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosExistentes || 0)})  |  Novos Serviços: ${selectedGerenciaDetail.servicosNovos?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosNovos || 0)})  |  VALOR TOTAL GERAL: ${formatCurrency(selectedGerenciaDetail.valorTotalGeral || 0)}`,
+        `Total de Solicitações: ${selectedGerenciaDetail.totalSolicitacoes || 0}  |  Aquisições (${originFilterLabel}): ${aquisicoes.length} itens (${formatCurrency(totalValAqFiltered)})  |  Serv. Existentes: ${selectedGerenciaDetail.servicosExistentes?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosExistentes || 0)})  |  Novos Serviços: ${selectedGerenciaDetail.servicosNovos?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosNovos || 0)})  |  VALOR TOTAL GERAL: ${formatCurrency(selectedGerenciaDetail.valorTotalGeral || 0)}`,
         14,
         26
       );
@@ -1259,19 +1323,19 @@ export function DiretoriaVisaoGerencial({
       let currentY = 32;
 
       // 1. Tabela de Aquisições
-      const aquisicoes = selectedGerenciaDetail.aquisicaoItems || [];
       if (aquisicoes.length > 0) {
         doc.setFontSize(10);
         doc.setTextColor(29, 78, 216);
-        doc.text(`1. Aquisições (${aquisicoes.length} itens - Total: ${formatCurrency(selectedGerenciaDetail.valorAquisicao || 0)})`, 14, currentY);
+        doc.text(`1. Aquisições (${originFilterLabel}: ${aquisicoes.length} itens - Total: ${formatCurrency(totalValAqFiltered)})`, 14, currentY);
         currentY += 4;
 
-        const aqHeaders = ["Gerência", "ID_DIRETORIA", "Código", "Descrição do Item", "Categoria", "Unid.", "Qtd", "Valor Unit.", "Valor Total", "Prioridade", "Status"];
+        const aqHeaders = ["Gerência", "ID_DIR", "Código", "Descrição do Item", "Origem", "Categoria", "Unid.", "Qtd", "Valor Unit.", "Valor Total", "Prioridade", "Status", "Observação"];
         const aqRows = aquisicoes.map((i: any) => [
           String(i.gerencia || gSigla),
           String(i.diretoria || siglaUpper),
           String(i.codigo),
           String(i.descricao || ""),
+          getOriginExportText(i),
           String(i.categoria || "-"),
           String(i.unidade || "UN"),
           String(i.qtdEstimada || 0),
@@ -1279,6 +1343,7 @@ export function DiretoriaVisaoGerencial({
           formatCurrency(i.valorTotal || i.qtdEstimada * i.valorUnitario || 0),
           String(i.prioridade || "-"),
           String(i.status || "rascunho"),
+          stripTransferOriginTags(i.observacao) || "-",
         ]);
 
         autoTable(doc, {
@@ -1290,26 +1355,28 @@ export function DiretoriaVisaoGerencial({
             fillColor: [30, 58, 138],
             textColor: 255,
             fontStyle: "bold",
-            fontSize: 7.5,
+            fontSize: 7,
             halign: "center",
           },
           styles: {
-            fontSize: 7,
-            cellPadding: 2,
+            fontSize: 6.5,
+            cellPadding: 1.8,
             valign: "middle",
           },
           columnStyles: {
-            0: { halign: "center", cellWidth: 16 },
-            1: { halign: "center", cellWidth: 18 },
-            2: { halign: "center", cellWidth: 14 },
+            0: { halign: "center", cellWidth: 14 },
+            1: { halign: "center", cellWidth: 14 },
+            2: { halign: "center", cellWidth: 13 },
             3: { halign: "left" },
-            4: { halign: "left", cellWidth: 32 },
-            5: { halign: "center", cellWidth: 10 },
-            6: { halign: "center", cellWidth: 12, fontStyle: "bold" },
-            7: { halign: "right", cellWidth: 20 },
-            8: { halign: "right", cellWidth: 22, fontStyle: "bold" },
-            9: { halign: "center", cellWidth: 16 },
-            10: { halign: "center", cellWidth: 18 },
+            4: { halign: "left", cellWidth: 24 },
+            5: { halign: "left", cellWidth: 26 },
+            6: { halign: "center", cellWidth: 10 },
+            7: { halign: "center", cellWidth: 11, fontStyle: "bold" },
+            8: { halign: "right", cellWidth: 18 },
+            9: { halign: "right", cellWidth: 20, fontStyle: "bold" },
+            10: { halign: "center", cellWidth: 15 },
+            11: { halign: "center", cellWidth: 16 },
+            12: { halign: "left", cellWidth: 26 },
           },
         });
 

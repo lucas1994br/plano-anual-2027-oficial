@@ -11,7 +11,7 @@ import { PlanItem, SolicitacaoStatus, ServicoItem, GrauPrioridade, Diretoria, Ge
 import { useMaterialDescriptions } from "@/hooks/useMaterialDescriptions";
 import { useActivityRestrictions } from "@/hooks/useActivityRestrictions";
 import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos } from "@/lib/services";
-import { buildTransferOriginMapFromLogs, buildTransferOriginTag, classifySolicitacaoOrigin, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin } from "@/lib/transferOrigin";
+import { buildTransferOriginMapFromLogs, buildTransferOriginTag, classifySolicitacaoOrigin, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin, stripTransferOriginTags } from "@/lib/transferOrigin";
 import { buildMaterialMetadataFromLogs, resolveSolicitacaoMaterial } from "@/lib/materialIdentification";
 import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/common/BulkActionDialogs";
 import { ServicoEditDialog, AquisicaoEditDialog } from "@/components/common/ItemEditDialogs";
@@ -2223,43 +2223,83 @@ const DiretoriaAprovacao = () => {
   };
 
   const exportToPDF = () => {
-    // Dinamic import para evitar problemas de compatibilidade
     import("jspdf").then(({ jsPDF }) => {
-      import("jspdf-autotable").then(() => {
-        const doc = new jsPDF() as any;
+      import("jspdf-autotable").then(({ default: autoTable }) => {
+        const doc = new jsPDF({ orientation: "landscape", format: "a4" }) as any;
         const columnStyles = {
-          0: { halign: "center" },
+          0: { halign: "center", cellWidth: 18 },
           1: { halign: "left" },
-          2: { halign: "center" },
-          3: { halign: "center" },
-          4: { halign: "right" },
-          5: { halign: "right" },
-          6: { halign: "right" }
+          2: { halign: "left", cellWidth: 32 },
+          3: { halign: "center", cellWidth: 16 },
+          4: { halign: "center", cellWidth: 18 },
+          5: { halign: "right", cellWidth: 14 },
+          6: { halign: "right", cellWidth: 22 },
+          7: { halign: "right", cellWidth: 24 },
+          8: { halign: "left", cellWidth: 34 },
+        } as const;
+
+        const getOriginExportText = (item: PlanItem) => {
+          const transferLabel = formatTransferOriginLabel(
+            resolveItemTransferOrigin({
+              id: item.id,
+              observacao: item.observacao,
+              diretoriaOrigemId: item.diretoria_origem_id,
+              diretoriasMap: diretoriaMap,
+              gerenciasMap: globalGerenciaMap,
+              originByItemId: transferOriginByItemId,
+            })
+          );
+          if (transferLabel) return transferLabel;
+          const kind = classifySolicitacaoOrigin({
+            item,
+            currentDiretoriaId: diretoria?.id,
+            currentDiretoriaSigla: siglaUpper,
+            diretoriasMap: diretoriaMap,
+            gerenciasMap: globalGerenciaMap,
+            originByItemId: transferOriginByItemId,
+            createdItemIds: createdItemIdsFromLogs,
+          });
+          return kind === "NATIVO" ? "Origem: Nativo" : "-";
         };
 
         const tableData = recebidosTableItems.map((item) => [
-          item.codigo && Number(item.codigo) > 0 ? item.codigo : "Não identificado",
-          (item.descricao || "Não identificado").substring(0, 40),
-          item.gerencia,
-          item.prioridade,
-          item.qtdEstimada,
+          item.codigo && Number(item.codigo) > 0 ? String(item.codigo) : "Não identificado",
+          String(item.descricao || "Não identificado"),
+          getOriginExportText(item),
+          String(item.gerencia || "-"),
+          String(item.prioridade || "-"),
+          String(item.qtdEstimada ?? 0),
           formatCurrency(item.valorUnitario),
-          formatCurrency((Number(item.qtdEstimada) || 0) * (Number(item.valorUnitario) || 0))
+          formatCurrency((Number(item.qtdEstimada) || 0) * (Number(item.valorUnitario) || 0)),
+          stripTransferOriginTags(item.observacao) || "-",
         ]);
 
-        doc.autoTable({
-          head: [["Cód.", "Descrição", "Gerência", "Prioridade", "Qtd.", "Valor Unit.", "Total"]],
+        doc.setFontSize(12);
+        doc.text(`Painel de Aprovação - ${diretoria?.sigla || siglaUpper}`, 14, 14);
+
+        autoTable(doc, {
+          head: [["Cód.", "Descrição", "Origem", "Gerência", "Prioridade", "Qtd.", "Valor Unit.", "Total", "Observação"]],
           body: tableData,
           columnStyles,
-          headStyles: { fillColor: [41, 128, 185], textColor: 255, fontStyle: 'bold' },
-          theme: 'striped',
-          margin: { top: 10, right: 10, bottom: 10, left: 10 },
-          startY: 20
+          headStyles: { fillColor: [41, 128, 185], textColor: 255, fontStyle: "bold", fontSize: 8 },
+          styles: { fontSize: 7.5, cellPadding: 2, valign: "middle" },
+          theme: "striped",
+          margin: { top: 20, right: 10, bottom: 14, left: 10 },
+          startY: 20,
         });
-  
-        doc.text(`Painel de Aprovação - ${diretoria?.sigla}`, 10, 10);
-        doc.text(`Total: R$ ${summary.valorTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`, 10, doc.lastAutoTable.finalY + 10);
-        doc.save(`aprovacao_${diretoria?.sigla}_${new Date().toISOString().split('T')[0]}.pdf`);
+
+        const totalExportado = recebidosTableItems.reduce(
+          (acc, item) => acc + (Number(item.qtdEstimada) || 0) * (Number(item.valorUnitario) || 0),
+          0
+        );
+        const finalY = doc.lastAutoTable?.finalY ? doc.lastAutoTable.finalY + 8 : 30;
+        doc.setFontSize(10);
+        doc.text(
+          `Total (${recebidosTableItems.length} itens): R$ ${totalExportado.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`,
+          14,
+          finalY
+        );
+        doc.save(`aprovacao_${diretoria?.sigla}_${new Date().toISOString().split("T")[0]}.pdf`);
       });
     });
   };
@@ -2311,7 +2351,7 @@ const DiretoriaAprovacao = () => {
 
   const exportServicosToPDF = () => {
     import("jspdf").then(({ jsPDF }) => {
-      import("jspdf-autotable").then(() => {
+      import("jspdf-autotable").then(({ default: autoTable }) => {
         const doc = new jsPDF({ orientation: "landscape", format: "a4" }) as any;
         const columnStyles = {
           0: { halign: "left" },
@@ -2322,7 +2362,7 @@ const DiretoriaAprovacao = () => {
           5: { halign: "left" },
           6: { halign: "center" },
           7: { halign: "right" }
-        };
+        } as const;
 
         const isNovos = selectedOption === "servicos_novos";
         const categoryTitle = isNovos ? "Novos Serviços" : "Serviços Existentes";
@@ -2339,20 +2379,21 @@ const DiretoriaAprovacao = () => {
           `R$ ${(s.estimativaValor || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`
         ]);
 
-        doc.autoTable({
+        doc.text(`Painel de Aprovação - ${categoryTitle} - ${diretoria?.sigla}`, 10, 12);
+
+        autoTable(doc, {
           head: [["Objeto", "Contrato", "Contratada", "Gerência", "Unid. Demandante", "Justificativa", "Prioridade", "Estimativa Valor"]],
           body: tableData,
           columnStyles,
           headStyles: { fillColor: [41, 128, 185], textColor: 255, fontStyle: 'bold' },
           theme: 'striped',
-          margin: { top: 10, right: 10, bottom: 10, left: 10 },
+          margin: { top: 20, right: 10, bottom: 10, left: 10 },
           startY: 20
         });
-  
-        doc.text(`Painel de Aprovação - ${categoryTitle} - ${diretoria?.sigla}`, 10, 10);
-        
+
         const totalValue = servicosFiltradasPorStatus.reduce((acc: number, s: any) => acc + (s.estimativaValor || 0), 0);
-        doc.text(`Total: R$ ${totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`, 10, doc.lastAutoTable.finalY + 10);
+        const finalY = doc.lastAutoTable?.finalY ? doc.lastAutoTable.finalY + 10 : 30;
+        doc.text(`Total: R$ ${totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`, 10, finalY);
         doc.save(`aprovacao_${categoryFile}_${diretoria?.sigla}_${new Date().toISOString().split('T')[0]}.pdf`);
       });
     });
