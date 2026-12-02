@@ -4,6 +4,7 @@ export { supabase };
 import * as gs from "./googleSheetsClient.ts";
 import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, TransferOriginType } from "./transferOrigin.ts";
 import { isNovoServicoRecord } from "./categoriaAdmin.ts";
+import { resolveSolicitacaoMaterial } from "./materialIdentification.ts";
 
 function normalizePeriodo(p: any) {
   if (!p) return p;
@@ -104,26 +105,16 @@ function mapDbToPlanItem(s: any): PlanItem {
   const unitVal = parseSafeNumber(s.valor_unitario ?? s.item?.valor_unitario, 0);
   const qtdVal = parseSafeNumber(s.qtd_estimada ?? s.qtdEstimada, 0);
 
-  // Busca no cache em memória se codigo ou descricao estiverem faltando
-  let catItem = null;
-  if (s.item_id) {
-    catItem = memoryCatalogById.get(String(s.item_id).trim().toLowerCase());
-  }
-  const rawCode = s.codigo ?? s.item?.codigo ?? (catItem ? catItem.codigo : 0);
-  const code = Number(rawCode) || 0;
-  if (!catItem && code > 0) {
-    catItem = memoryCatalogByCode.get(code);
-  }
-
-  const rawDesc = s.descricao || s.item?.descricao || (catItem ? catItem.descricao : "");
-  const desc = (catItem && catItem.descricao && catItem.descricao.trim().length > 0)
-    ? catItem.descricao
-    : ((rawDesc && rawDesc.toLowerCase() !== "material não especificado" && rawDesc.toLowerCase() !== "diversos") ? rawDesc : (catItem?.descricao || rawDesc));
-
-  const cat = (catItem && catItem.categoria && catItem.categoria !== "diversos")
-    ? catItem.categoria
-    : ((s.categoria && s.categoria !== "diversos") ? s.categoria : (s.item?.categoria || "MATERIAIS DE CUSTEIO"));
-  const un = (catItem && catItem.unidade) || s.unidade || s.item?.unidade || "un";
+  const resolved = resolveSolicitacaoMaterial({
+    solicitacao: s,
+    catalogoById: memoryCatalogById,
+    catalogoByCodigo: memoryCatalogByCode,
+  });
+  const catItem = resolved.catItem;
+  const code = resolved.codigo;
+  const desc = resolved.descricao;
+  const cat = resolved.categoria;
+  const un = resolved.unidade;
 
   const resolvedGerencia = s.gerencias?.sigla 
     || (s.gerencia && !String(s.gerencia).includes("-") ? s.gerencia : undefined)
@@ -156,6 +147,9 @@ function mapDbToPlanItem(s: any): PlanItem {
     diretoria_id: s.diretoria_id,
     diretoriaSigla: s.diretoriaSigla || s.diretorias?.sigla,
     periodo_id: s.periodo_id,
+    tipo_origem: s.tipo_origem ?? null,
+    diretoria_origem_id: s.diretoria_origem_id ?? null,
+    diretoria_destino_id: s.diretoria_destino_id ?? null,
     created_at: s.created_at,
     updated_at: s.updated_at,
     item: {
@@ -804,6 +798,10 @@ export async function getSolicitacoesByGerencia(
   gerenciaId: string,
   periodoId: string
 ): Promise<PlanItem[]> {
+  if (memoryCatalogById.size === 0) {
+    await getItensCatalogo().catch(() => []);
+  }
+
   if (gs.isGoogleSheetsActive()) {
     const rows = await gs.gsGetSolicitacoes({ gerencia_id: gerenciaId, periodo_id: periodoId });
     return deduplicateById((rows || []).map(mapDbToPlanItem));
@@ -819,29 +817,40 @@ export async function getSolicitacoesByGerencia(
       .range(from, to) as unknown as Promise<PostgrestSingleResponse<any[]>>
   );
 
-  return deduplicateById(data.map((s: any) => ({
-    id: s.id,
-    item_id: s.item_id,
-    codigo: s.item?.codigo ?? (s.codigo ? Number(s.codigo) : 0),
-    descricao: s.descricao || s.item?.descricao || "",
-    categoria: s.categoria || s.item?.categoria || "diversos",
-    unidade: s.unidade || s.item?.unidade || "un",
-    valorUnitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    valor_unitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    qtdEstimada: s.qtd_estimada ?? 0,
-    qtd_estimada: s.qtd_estimada ?? 0,
-    prioridade: s.prioridade || "Baixa",
-    observacao: s.observacao || "",
-    status: s.status as SolicitacaoStatus,
-    justificativaRejeicao: s.justificativa_rejeicao || "",
-    justificativa_rejeicao: s.justificativa_rejeicao || "",
-    gerencia: s.gerencias?.sigla || "",
-    gerencia_id: s.gerencia_id,
-    diretoria_id: s.diretoria_id,
-    periodo_id: s.periodo_id,
-    created_at: s.created_at,
-    updated_at: s.updated_at,
-  } as unknown as PlanItem)));
+  return deduplicateById(data.map((s: any) => {
+    const resolved = resolveSolicitacaoMaterial({
+      solicitacao: s,
+      catalogoById: memoryCatalogById,
+      catalogoByCodigo: memoryCatalogByCode,
+      defaultCategoria: "diversos",
+    });
+    return {
+      id: s.id,
+      item_id: s.item_id,
+      codigo: resolved.codigo,
+      descricao: resolved.descricao,
+      categoria: resolved.categoria,
+      unidade: resolved.unidade,
+      valorUnitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      valor_unitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      qtdEstimada: s.qtd_estimada ?? 0,
+      qtd_estimada: s.qtd_estimada ?? 0,
+      prioridade: s.prioridade || "Baixa",
+      observacao: s.observacao || "",
+      status: s.status as SolicitacaoStatus,
+      justificativaRejeicao: s.justificativa_rejeicao || "",
+      justificativa_rejeicao: s.justificativa_rejeicao || "",
+      gerencia: s.gerencias?.sigla || "",
+      gerencia_id: s.gerencia_id,
+      diretoria_id: s.diretoria_id,
+      periodo_id: s.periodo_id,
+      tipo_origem: s.tipo_origem ?? null,
+      diretoria_origem_id: s.diretoria_origem_id ?? null,
+      diretoria_destino_id: s.diretoria_destino_id ?? null,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    } as unknown as PlanItem;
+  }));
 }
 
 export async function deleteSolicitacao(itemId: string | number): Promise<boolean> {
@@ -958,6 +967,10 @@ export async function getSolicitacoesByDiretoria(
   diretoriaId: string,
   periodoId: string
 ): Promise<PlanItem[]> {
+  if (memoryCatalogById.size === 0) {
+    await getItensCatalogo().catch(() => []);
+  }
+
   if (gs.isGoogleSheetsActive()) {
     const [, rows] = await Promise.all([
       memoryGerenciasById.size === 0 ? getTodasGerencias().catch(() => []) : Promise.resolve([]),
@@ -996,30 +1009,41 @@ export async function getSolicitacoesByDiretoria(
       .range(from, to) as unknown as Promise<PostgrestSingleResponse<PlanItem[]>>;
   });
 
-  return deduplicateById(data.map((s: any) => ({
-    id: s.id,
-    item_id: s.item_id,
-    codigo: s.item?.codigo ?? (s.codigo ? Number(s.codigo) : 0),
-    descricao: s.descricao || s.item?.descricao || "",
-    categoria: s.categoria || s.item?.categoria || "diversos",
-    unidade: s.unidade || s.item?.unidade || "un",
-    valorUnitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    valor_unitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    qtdEstimada: s.qtd_estimada ?? 0,
-    qtd_estimada: s.qtd_estimada ?? 0,
-    prioridade: s.prioridade || "Média",
-    observacao: s.observacao || "",
-    status: s.status as SolicitacaoStatus,
-    justificativaRejeicao: s.justificativa_rejeicao || "",
-    justificativa_rejeicao: s.justificativa_rejeicao || "",
-    gerencia: s.gerencias?.sigla || "N/A",
-    gerencia_id: s.gerencia_id,
-    diretoria_id: s.diretoria_id,
-    diretoriaSigla: s.diretorias?.sigla,
-    periodo_id: s.periodo_id,
-    created_at: s.created_at,
-    updated_at: s.updated_at,
-  } as PlanItem)));
+  return deduplicateById(data.map((s: any) => {
+    const resolved = resolveSolicitacaoMaterial({
+      solicitacao: s,
+      catalogoById: memoryCatalogById,
+      catalogoByCodigo: memoryCatalogByCode,
+      defaultCategoria: "diversos",
+    });
+    return {
+      id: s.id,
+      item_id: s.item_id,
+      codigo: resolved.codigo,
+      descricao: resolved.descricao,
+      categoria: resolved.categoria,
+      unidade: resolved.unidade,
+      valorUnitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      valor_unitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      qtdEstimada: s.qtd_estimada ?? 0,
+      qtd_estimada: s.qtd_estimada ?? 0,
+      prioridade: s.prioridade || "Média",
+      observacao: s.observacao || "",
+      status: s.status as SolicitacaoStatus,
+      justificativaRejeicao: s.justificativa_rejeicao || "",
+      justificativa_rejeicao: s.justificativa_rejeicao || "",
+      gerencia: s.gerencias?.sigla || "N/A",
+      gerencia_id: s.gerencia_id,
+      diretoria_id: s.diretoria_id,
+      diretoriaSigla: s.diretorias?.sigla,
+      periodo_id: s.periodo_id,
+      tipo_origem: s.tipo_origem ?? null,
+      diretoria_origem_id: s.diretoria_origem_id ?? null,
+      diretoria_destino_id: s.diretoria_destino_id ?? null,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    } as PlanItem;
+  }));
 }
 
 export async function getSolicitacoesByPeriodo({
@@ -1027,6 +1051,10 @@ export async function getSolicitacoesByPeriodo({
 }: {
   periodoId: string;
 }): Promise<PlanItem[]> {
+  if (memoryCatalogById.size === 0) {
+    await getItensCatalogo().catch(() => []);
+  }
+
   if (gs.isGoogleSheetsActive()) {
     const rows = await gs.gsGetSolicitacoes({ periodo_id: periodoId });
     return deduplicateById((rows || []).map(mapDbToPlanItem));
@@ -1041,30 +1069,41 @@ export async function getSolicitacoesByPeriodo({
       .range(from, to) as unknown as Promise<PostgrestSingleResponse<PlanItem[]>>
   );
 
-  return data.map((s: any) => ({
-    id: s.id,
-    item_id: s.item_id,
-    codigo: s.item?.codigo ?? (s.codigo ? Number(s.codigo) : 0),
-    descricao: s.descricao || s.item?.descricao || "",
-    categoria: s.categoria || s.item?.categoria || "diversos",
-    unidade: s.unidade || s.item?.unidade || "un",
-    valorUnitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    valor_unitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    qtdEstimada: s.qtd_estimada ?? 0,
-    qtd_estimada: s.qtd_estimada ?? 0,
-    prioridade: s.prioridade || "Média",
-    observacao: s.observacao || "",
-    status: s.status as SolicitacaoStatus,
-    justificativaRejeicao: s.justificativa_rejeicao || "",
-    justificativa_rejeicao: s.justificativa_rejeicao || "",
-    gerencia: s.gerencias?.sigla || "N/A",
-    gerencia_id: s.gerencia_id,
-    diretoria_id: s.diretoria_id,
-    diretoriaSigla: s.diretorias?.sigla,
-    periodo_id: s.periodo_id,
-    created_at: s.created_at,
-    updated_at: s.updated_at,
-  } as PlanItem));
+  return data.map((s: any) => {
+    const resolved = resolveSolicitacaoMaterial({
+      solicitacao: s,
+      catalogoById: memoryCatalogById,
+      catalogoByCodigo: memoryCatalogByCode,
+      defaultCategoria: "diversos",
+    });
+    return {
+      id: s.id,
+      item_id: s.item_id,
+      codigo: resolved.codigo,
+      descricao: resolved.descricao,
+      categoria: resolved.categoria,
+      unidade: resolved.unidade,
+      valorUnitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      valor_unitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      qtdEstimada: s.qtd_estimada ?? 0,
+      qtd_estimada: s.qtd_estimada ?? 0,
+      prioridade: s.prioridade || "Média",
+      observacao: s.observacao || "",
+      status: s.status as SolicitacaoStatus,
+      justificativaRejeicao: s.justificativa_rejeicao || "",
+      justificativa_rejeicao: s.justificativa_rejeicao || "",
+      gerencia: s.gerencias?.sigla || "N/A",
+      gerencia_id: s.gerencia_id,
+      diretoria_id: s.diretoria_id,
+      diretoriaSigla: s.diretorias?.sigla,
+      periodo_id: s.periodo_id,
+      tipo_origem: s.tipo_origem ?? null,
+      diretoria_origem_id: s.diretoria_origem_id ?? null,
+      diretoria_destino_id: s.diretoria_destino_id ?? null,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    } as PlanItem;
+  });
 }
 
 export async function getServicosByPeriodo({
@@ -1134,6 +1173,10 @@ export async function getServicosResumoByPeriodo({
 export async function getSolicitacoesCompras(
   periodoId: string
 ): Promise<unknown[]> {
+  if (memoryCatalogById.size === 0) {
+    await getItensCatalogo().catch(() => []);
+  }
+
   if (gs.isGoogleSheetsActive()) {
     const rows = await gs.gsGetSolicitacoes({
       periodo_id: periodoId,
@@ -1152,30 +1195,38 @@ export async function getSolicitacoesCompras(
       .range(from, to) as unknown as Promise<PostgrestSingleResponse<unknown[]>>
   );
 
-  return data.map((s: any) => ({
-    id: s.id,
-    item_id: s.item_id,
-    codigo: s.item?.codigo ?? (s.codigo ? Number(s.codigo) : 0),
-    descricao: s.descricao || s.item?.descricao || "",
-    categoria: s.categoria || s.item?.categoria || "diversos",
-    unidade: s.unidade || s.item?.unidade || "un",
-    valor_unitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    valorUnitario: s.valor_unitario ?? s.item?.valor_unitario ?? 0,
-    qtd_estimada: s.qtd_estimada ?? 0,
-    qtdEstimada: s.qtd_estimada ?? 0,
-    prioridade: s.prioridade || "Média",
-    observacao: s.observacao || "",
-    status: s.status as SolicitacaoStatus,
-    justificativa_rejeicao: s.justificativa_rejeicao || "",
-    justificativaRejeicao: s.justificativa_rejeicao || "",
-    gerencia_id: s.gerencia_id,
-    diretoria_id: s.diretoria_id,
-    periodo_id: s.periodo_id,
-    gerencias: s.gerencias,
-    diretorias: s.diretorias,
-    created_at: s.created_at,
-    updated_at: s.updated_at,
-  }));
+  return data.map((s: any) => {
+    const resolved = resolveSolicitacaoMaterial({
+      solicitacao: s,
+      catalogoById: memoryCatalogById,
+      catalogoByCodigo: memoryCatalogByCode,
+      defaultCategoria: "diversos",
+    });
+    return {
+      id: s.id,
+      item_id: s.item_id,
+      codigo: resolved.codigo,
+      descricao: resolved.descricao,
+      categoria: resolved.categoria,
+      unidade: resolved.unidade,
+      valor_unitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      valorUnitario: s.valor_unitario ?? resolved.catItem?.valor_unitario ?? s.item?.valor_unitario ?? 0,
+      qtd_estimada: s.qtd_estimada ?? 0,
+      qtdEstimada: s.qtd_estimada ?? 0,
+      prioridade: s.prioridade || "Média",
+      observacao: s.observacao || "",
+      status: s.status as SolicitacaoStatus,
+      justificativa_rejeicao: s.justificativa_rejeicao || "",
+      justificativaRejeicao: s.justificativa_rejeicao || "",
+      gerencia_id: s.gerencia_id,
+      diretoria_id: s.diretoria_id,
+      periodo_id: s.periodo_id,
+      gerencias: s.gerencias,
+      diretorias: s.diretorias,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+    };
+  });
 }
 
 export async function getServicosCompras(periodoId: string): Promise<unknown[]> {
@@ -1199,6 +1250,20 @@ export async function getServicosCompras(periodoId: string): Promise<unknown[]> 
   );
 }
 
+function isMissingOriginColumnError(error: any): boolean {
+  const msg = String(error?.message || error?.details || error?.hint || "").toLowerCase();
+  return (
+    msg.includes("tipo_origem") ||
+    msg.includes("diretoria_origem_id") ||
+    msg.includes("diretoria_destino_id")
+  );
+}
+
+function stripOriginColumns<T extends Record<string, any>>(obj: T): Omit<T, "tipo_origem" | "diretoria_origem_id" | "diretoria_destino_id"> {
+  const { tipo_origem: _t, diretoria_origem_id: _o, diretoria_destino_id: _d, ...rest } = obj;
+  return rest;
+}
+
 export async function createSolicitacao(solicitacao: Partial<PlanItem> & {
   periodo_id: string;
   diretoria_id: string;
@@ -1215,13 +1280,18 @@ export async function createSolicitacao(solicitacao: Partial<PlanItem> & {
 
   let itemId = solicitacao.item_id;
   if (!itemId && solicitacao.codigo) {
-    const { data: itemData } = await supabase
-      .from("itens_catalogo")
-      .select("id, valor_unitario")
-      .eq("codigo", solicitacao.codigo)
-      .maybeSingle();
-    if (itemData) {
-      itemId = itemData.id;
+    const cachedItem = memoryCatalogByCode.get(Number(solicitacao.codigo));
+    if (cachedItem?.id) {
+      itemId = String(cachedItem.id);
+    } else {
+      const { data: itemRows } = await supabase
+        .from("itens_catalogo")
+        .select("id, valor_unitario")
+        .eq("codigo", solicitacao.codigo)
+        .limit(1);
+      if (itemRows && itemRows.length > 0 && itemRows[0]?.id) {
+        itemId = itemRows[0].id;
+      }
     }
   }
 
@@ -1239,23 +1309,46 @@ export async function createSolicitacao(solicitacao: Partial<PlanItem> & {
     prioridade: solicitacao.prioridade || "Baixa",
     observacao: solicitacao.observacao || null,
     status: solicitacao.status || "rascunho",
+    tipo_origem: solicitacao.tipo_origem || "NATIVO",
+    diretoria_origem_id: solicitacao.diretoria_origem_id ?? null,
+    diretoria_destino_id: solicitacao.diretoria_destino_id ?? null,
   };
 
   if (gs.isGoogleSheetsActive()) {
     const created = await gs.gsCreateSolicitacao({ ...payload, codigo: solicitacao.codigo, descricao: solicitacao.descricao, categoria: solicitacao.categoria, unidade: solicitacao.unidade });
-    await registrarLogAtividade("CRIAR", "solicitacoes", created.id, payload);
+    await registrarLogAtividade("CRIAR", "solicitacoes", created.id, {
+      ...payload,
+      item_codigo: solicitacao.codigo,
+      descricao: solicitacao.descricao,
+      categoria: solicitacao.categoria,
+    });
     return mapDbToPlanItem(created);
   }
 
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from("solicitacoes")
     .insert([payload])
     .select()
     .single();
 
+  if (error && isMissingOriginColumnError(error)) {
+    const retry = await supabase
+      .from("solicitacoes")
+      .insert([stripOriginColumns(payload)])
+      .select()
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
+
   if (error) throw error;
   
-  await registrarLogAtividade("CRIAR", "solicitacoes", data.id, payload);
+  await registrarLogAtividade("CRIAR", "solicitacoes", data.id, {
+    ...payload,
+    item_codigo: solicitacao.codigo,
+    descricao: solicitacao.descricao,
+    categoria: solicitacao.categoria,
+  });
 
   return {
     id: data.id,
@@ -1292,6 +1385,9 @@ export async function updateSolicitacao(
   if (updates.justificativa_rejeicao !== undefined) dbUpdates.justificativa_rejeicao = updates.justificativa_rejeicao;
   if (updates.justificativaRejeicao !== undefined) dbUpdates.justificativa_rejeicao = updates.justificativaRejeicao;
   if (updates.item_id !== undefined) dbUpdates.item_id = updates.item_id;
+  if (updates.tipo_origem !== undefined) dbUpdates.tipo_origem = updates.tipo_origem;
+  if (updates.diretoria_origem_id !== undefined) dbUpdates.diretoria_origem_id = updates.diretoria_origem_id;
+  if (updates.diretoria_destino_id !== undefined) dbUpdates.diretoria_destino_id = updates.diretoria_destino_id;
 
   if (Object.keys(dbUpdates).length === 0 && updates.descricao === undefined && updates.unidade === undefined) {
     return {} as PlanItem;
@@ -1316,12 +1412,23 @@ export async function updateSolicitacao(
     return mapDbToPlanItem(updated);
   }
 
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from("solicitacoes")
     .update(dbUpdates)
     .eq("id", id)
     .select()
     .single();
+
+  if (error && isMissingOriginColumnError(error)) {
+    const retry = await supabase
+      .from("solicitacoes")
+      .update(stripOriginColumns(dbUpdates))
+      .eq("id", id)
+      .select()
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error) throw error;
 
@@ -4722,6 +4829,7 @@ export async function transferirSolicitacoesParaGerenciaBulk(
 
   let finalTargetDirId = targetDiretoriaId || "";
   let finalTargetGerId = targetGerenciaId || "";
+  let resolvedSourceDirId = "";
   let gerencias: Record<string, unknown>[] = [];
 
   try {
@@ -4730,6 +4838,22 @@ export async function transferirSolicitacoesParaGerenciaBulk(
       getDiretorias(),
     ]);
     gerencias = gers || [];
+
+    if (origemSigla) {
+      const origemDirObj = (todasDiretorias || []).find(
+        (d: any) => String(d.sigla || "").toUpperCase() === String(origemSigla).trim().toUpperCase()
+      );
+      if (origemDirObj?.id) {
+        resolvedSourceDirId = String(origemDirObj.id);
+      } else {
+        const origemGerObj = (gerencias || []).find(
+          (g: any) => String(g.sigla || "").toUpperCase() === String(origemSigla).trim().toUpperCase()
+        );
+        if (origemGerObj?.diretoria_id) {
+          resolvedSourceDirId = String(origemGerObj.diretoria_id);
+        }
+      }
+    }
 
     // Se NÃO foi informada a diretoria de destino explicitamente, tenta inferir pela gerência/sigla
     if (!finalTargetDirId) {
@@ -4785,20 +4909,24 @@ export async function transferirSolicitacoesParaGerenciaBulk(
         gerencia_id: finalTargetGerId,
         diretoria_id: targetDirId,
         status: novoStatus,
+        tipo_origem: "TRANSFERIDO",
+        ...(resolvedSourceDirId ? { diretoria_origem_id: resolvedSourceDirId } : {}),
+        ...(targetDirId ? { diretoria_destino_id: targetDirId } : {}),
         ...(tagOrigem ? { observacao: tagOrigem } : {}),
         updated_at: now,
       }));
       ops.push(gs.gsUpdateSolicitacoesBulkData(bulkItems));
     } else {
       ops.push(gs.gsTransferirSolicitacoesParaGerenciaBulk(ids, finalTargetGerId, targetDirId));
-      if (tagOrigem) {
-        const obsItems = ids.map((id: string) => ({
-          id,
-          observacao: tagOrigem,
-          updated_at: now,
-        }));
-        ops.push(gs.gsUpdateSolicitacoesBulkData(obsItems));
-      }
+      const obsItems = ids.map((id: string) => ({
+        id,
+        tipo_origem: "TRANSFERIDO",
+        ...(resolvedSourceDirId ? { diretoria_origem_id: resolvedSourceDirId } : {}),
+        ...(targetDirId ? { diretoria_destino_id: targetDirId } : {}),
+        ...(tagOrigem ? { observacao: tagOrigem } : {}),
+        updated_at: now,
+      }));
+      ops.push(gs.gsUpdateSolicitacoesBulkData(obsItems));
     }
 
     if (!skipLog) {
@@ -4821,43 +4949,67 @@ export async function transferirSolicitacoesParaGerenciaBulk(
   const updateData: any = {
     status: novoStatus,
     gerencia_id: finalTargetGerId,
+    tipo_origem: "TRANSFERIDO",
     updated_at: new Date().toISOString(),
   };
+  if (resolvedSourceDirId) {
+    updateData.diretoria_origem_id = resolvedSourceDirId;
+  }
   if (novoStatus === "aprovado") {
     updateData.aprovado_em = new Date().toISOString();
   }
   if (finalTargetDirId) {
     updateData.diretoria_id = finalTargetDirId;
+    updateData.diretoria_destino_id = finalTargetDirId;
   }
+
+  const updateRowSafe = async (rowId: string, payloadObj: Record<string, any>) => {
+    const { error } = await supabase.from("solicitacoes").update(payloadObj).eq("id", rowId);
+    if (error && isMissingOriginColumnError(error)) {
+      const retry = await supabase.from("solicitacoes").update(stripOriginColumns(payloadObj)).eq("id", rowId);
+      if (retry.error) throw retry.error;
+    } else if (error) {
+      throw error;
+    }
+  };
 
   if (tagOrigem) {
     const { data: currentRows } = await supabase
       .from("solicitacoes")
-      .select("id, observacao")
+      .select("id, observacao, diretoria_id")
       .in("id", ids);
 
     if (currentRows && currentRows.length > 0) {
       for (const row of currentRows) {
         const novaObs = mergeTransferOriginIntoObservacao(row.observacao, tagOrigem);
-        await supabase
-          .from("solicitacoes")
-          .update({
-            ...updateData,
-            observacao: novaObs,
-          })
-          .eq("id", row.id);
+        await updateRowSafe(row.id, {
+          ...updateData,
+          diretoria_origem_id: updateData.diretoria_origem_id || row.diretoria_id || null,
+          observacao: novaObs,
+        });
       }
     } else {
-      await supabase
+      const { error } = await supabase
         .from("solicitacoes")
         .update(updateData)
         .in("id", ids);
+      if (error && isMissingOriginColumnError(error)) {
+        await supabase.from("solicitacoes").update(stripOriginColumns(updateData)).in("id", ids);
+      }
     }
   } else {
-    const { error } = await supabase
+    let { error } = await supabase
       .from("solicitacoes")
       .update(updateData)
       .in("id", ids);
+
+    if (error && isMissingOriginColumnError(error)) {
+      const retry = await supabase
+        .from("solicitacoes")
+        .update(stripOriginColumns(updateData))
+        .in("id", ids);
+      error = retry.error;
+    }
 
     if (error) {
       console.error("Erro ao transferir solicitacoes em massa:", error);
@@ -4889,6 +5041,7 @@ export async function transferirServicosParaGerenciaBulk(
 
   let finalTargetDirId = targetDiretoriaId || "";
   let finalTargetGerId = targetGerenciaId || "";
+  let resolvedSourceDirId = "";
   let gerencias: Record<string, unknown>[] = [];
 
   try {
@@ -4897,6 +5050,22 @@ export async function transferirServicosParaGerenciaBulk(
       getDiretorias(),
     ]);
     gerencias = gers || [];
+
+    if (origemSigla) {
+      const origemDirObj = (todasDiretorias || []).find(
+        (d: any) => String(d.sigla || "").toUpperCase() === String(origemSigla).trim().toUpperCase()
+      );
+      if (origemDirObj?.id) {
+        resolvedSourceDirId = String(origemDirObj.id);
+      } else {
+        const origemGerObj = (gerencias || []).find(
+          (g: any) => String(g.sigla || "").toUpperCase() === String(origemSigla).trim().toUpperCase()
+        );
+        if (origemGerObj?.diretoria_id) {
+          resolvedSourceDirId = String(origemGerObj.diretoria_id);
+        }
+      }
+    }
 
     // Se NÃO foi informada a diretoria de destino explicitamente, tenta inferir pela gerência/sigla
     if (!finalTargetDirId) {
@@ -5184,6 +5353,9 @@ export async function transferirCategoriaAquisicao(params: {
         gerencia_id: firstGerId,
         diretoria_id: firstDirId,
         status: "aprovado",
+        tipo_origem: "TRANSFERIDO",
+        ...(sourceDiretoriaId ? { diretoria_origem_id: sourceDiretoriaId } : {}),
+        ...(firstDirId ? { diretoria_destino_id: firstDirId } : {}),
         ...(tagOrigem
           ? { observacao: mergeTransferOriginIntoObservacao(solById.get(String(id))?.observacao, tagOrigem) }
           : {}),
@@ -5281,7 +5453,7 @@ export async function transferirCategoriaAquisicao(params: {
 
       for (const sol of (solicitacoesData || [])) {
         try {
-          await supabase.from("solicitacoes").insert([{
+          const clonePayload: Record<string, any> = {
             periodo_id: sol.periodo_id || periodoId,
             diretoria_id: dirId,
             gerencia_id: gerId,
@@ -5292,7 +5464,14 @@ export async function transferirCategoriaAquisicao(params: {
             observacao: tagOrigem ? `${tagOrigem} ${sol.observacao || ""}`.trim() : sol.observacao,
             status: "aprovado",
             aprovado_em: new Date().toISOString(),
-          }]);
+            tipo_origem: "TRANSFERIDO",
+            diretoria_origem_id: sourceDiretoriaId || sol.diretoria_id || null,
+            diretoria_destino_id: dirId,
+          };
+          const { error: cloneErr } = await supabase.from("solicitacoes").insert([clonePayload]);
+          if (cloneErr && isMissingOriginColumnError(cloneErr)) {
+            await supabase.from("solicitacoes").insert([stripOriginColumns(clonePayload)]);
+          }
         } catch (e) {
           console.warn("Erro ao clonar para diretorias extras no Supabase:", e);
         }
@@ -5349,7 +5528,7 @@ export async function transferirCategoriaAquisicao(params: {
         }
 
         try {
-          await supabase.from("solicitacoes").insert([{
+          const semCustoPayload: Record<string, any> = {
             periodo_id: periodoId || itemRef.periodo_id,
             diretoria_id: dirId,
             gerencia_id: gerId,
@@ -5359,7 +5538,14 @@ export async function transferirCategoriaAquisicao(params: {
             prioridade: "Média",
             observacao: tagSemCusto,
             status: "rascunho",
-          }]);
+            tipo_origem: "TRANSFERIDO",
+            diretoria_origem_id: sourceDiretoriaId || null,
+            diretoria_destino_id: dirId,
+          };
+          const { error: semCustoErr } = await supabase.from("solicitacoes").insert([semCustoPayload]);
+          if (semCustoErr && isMissingOriginColumnError(semCustoErr)) {
+            await supabase.from("solicitacoes").insert([stripOriginColumns(semCustoPayload)]);
+          }
         } catch (e) {
           console.warn("Erro ao inserir solicitacao sem custo no Supabase:", e);
         }

@@ -364,11 +364,12 @@ export function buildTransferOriginMapFromLogs(
 export function resolveItemTransferOrigin(params: {
   id?: string | null;
   observacao?: string | null;
+  diretoriaOrigemId?: string | null;
   diretoriasMap?: Record<string, Partial<Diretoria>>;
   gerenciasMap?: Record<string, Partial<Gerencia>>;
   originByItemId?: Record<string, TransferOriginInfo>;
 }): TransferOriginInfo | null {
-  const { id, observacao, diretoriasMap, gerenciasMap, originByItemId } = params;
+  const { id, observacao, diretoriaOrigemId, diretoriasMap, gerenciasMap, originByItemId } = params;
 
   const fromObs = parseTransferOriginFromObservacao(observacao);
   if (fromObs) {
@@ -377,6 +378,91 @@ export function resolveItemTransferOrigin(params: {
 
   if (id && originByItemId?.[String(id)]) {
     return enrichOriginName(originByItemId[String(id)], diretoriasMap, gerenciasMap);
+  }
+
+  if (diretoriaOrigemId && diretoriasMap) {
+    const dir = diretoriasMap[String(diretoriaOrigemId)];
+    if (dir?.sigla || dir?.nome) {
+      return enrichOriginName(
+        {
+          tipo: "diretoria",
+          sigla: dir.sigla,
+          diretoriaSigla: dir.sigla,
+          nome: dir.nome,
+        },
+        diretoriasMap,
+        gerenciasMap
+      );
+    }
+  }
+
+  return null;
+}
+
+export type SolicitacaoOriginKind = "NATIVO" | "TRANSFERIDO" | null;
+
+/**
+ * Classifica a procedência de um item para filtragem e exibição no painel de aprovação:
+ * - "TRANSFERIDO": possui `tipo_origem === 'TRANSFERIDO'`, `diretoria_origem_id`, tag em `observacao` ou log `TRANSFERIR`.
+ * - "NATIVO": possui `tipo_origem === 'NATIVO'` ou evidência real de criação local (gerência real da diretoria / log `CRIAR`) sem transferência.
+ * - null: registro legado sem evidência suficiente (não é classificado artificialmente como nativo).
+ */
+export function classifySolicitacaoOrigin(params: {
+  item: {
+    id?: string | null;
+    observacao?: string | null;
+    tipo_origem?: "NATIVO" | "TRANSFERIDO" | null;
+    diretoria_origem_id?: string | null;
+    gerencia_id?: string | null;
+    diretoria_id?: string | null;
+  };
+  currentDiretoriaId?: string | null;
+  currentDiretoriaSigla?: string | null;
+  diretoriasMap?: Record<string, Partial<Diretoria>>;
+  gerenciasMap?: Record<string, Partial<Gerencia>>;
+  originByItemId?: Record<string, TransferOriginInfo>;
+  createdItemIds?: Set<string>;
+}): SolicitacaoOriginKind {
+  const {
+    item,
+    currentDiretoriaId,
+    currentDiretoriaSigla,
+    diretoriasMap,
+    gerenciasMap,
+    originByItemId,
+    createdItemIds,
+  } = params;
+
+  const transferOrigin = resolveItemTransferOrigin({
+    id: item.id,
+    observacao: item.observacao,
+    diretoriaOrigemId: item.diretoria_origem_id,
+    diretoriasMap,
+    gerenciasMap,
+    originByItemId,
+  });
+
+  if (item.tipo_origem === "TRANSFERIDO" || Boolean(item.diretoria_origem_id) || transferOrigin !== null) {
+    return "TRANSFERIDO";
+  }
+
+  if (item.tipo_origem === "NATIVO") {
+    return "NATIVO";
+  }
+
+  if (item.id && createdItemIds?.has(String(item.id))) {
+    return "NATIVO";
+  }
+
+  if (item.gerencia_id && gerenciasMap && currentDiretoriaId) {
+    const ger = gerenciasMap[String(item.gerencia_id)];
+    if (
+      ger &&
+      String(ger.diretoria_id || "") === String(currentDiretoriaId) &&
+      isRealGerenciaRecord(ger, currentDiretoriaSigla || undefined)
+    ) {
+      return "NATIVO";
+    }
   }
 
   return null;

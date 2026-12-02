@@ -27,6 +27,9 @@ export interface PlanItem {
   isOrcamentoCompartilhado?: boolean;
   gerencia_id?: string;
   diretoria_id?: string;
+  tipo_origem?: "NATIVO" | "TRANSFERIDO" | null;
+  diretoria_origem_id?: string | null;
+  diretoria_destino_id?: string | null;
 }
 
 export interface PlanSummary {

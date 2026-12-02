@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildTransferOriginMapFromLogs,
   buildTransferOriginTag,
+  classifySolicitacaoOrigin,
   detectCurrentTransferOrigin,
   formatTransferOriginLabel,
   mergeTransferOriginIntoObservacao,
@@ -166,6 +167,54 @@ describe("transferOrigin", () => {
     });
     expect(resolved).toBeNull();
     expect(formatTransferOriginLabel(resolved)).toBeNull();
+  });
+
+  it("classifica corretamente itens NATIVO, TRANSFERIDO (incluindo diretoria_origem_id) e legados indeterminados", () => {
+    const nativoPersistido = classifySolicitacaoOrigin({
+      item: { id: "s1", tipo_origem: "NATIVO", diretoria_id: "dir-dg" },
+      currentDiretoriaId: "dir-dg",
+      currentDiretoriaSigla: "DG",
+      diretoriasMap,
+      gerenciasMap,
+    });
+    expect(nativoPersistido).toBe("NATIVO");
+
+    const nativoGerencia = classifySolicitacaoOrigin({
+      item: { id: "s2", gerencia_id: "ger-gsad", diretoria_id: "dir-dg" },
+      currentDiretoriaId: "dir-dg",
+      currentDiretoriaSigla: "DG",
+      diretoriasMap,
+      gerenciasMap,
+    });
+    expect(nativoGerencia).toBe("NATIVO");
+
+    const transferidoDb = classifySolicitacaoOrigin({
+      item: { id: "s3", tipo_origem: "TRANSFERIDO", diretoria_origem_id: "dir-de", diretoria_id: "dir-dg" },
+      currentDiretoriaId: "dir-dg",
+      currentDiretoriaSigla: "DG",
+      diretoriasMap,
+      gerenciasMap,
+    });
+    expect(transferidoDb).toBe("TRANSFERIDO");
+
+    const labelDb = formatTransferOriginLabel(
+      resolveItemTransferOrigin({
+        id: "s3",
+        diretoriaOrigemId: "dir-de",
+        diretoriasMap,
+        gerenciasMap,
+      })
+    );
+    expect(labelDb).toBe("Origem: Diretoria DE");
+
+    const legadoIndeterminado = classifySolicitacaoOrigin({
+      item: { id: "s4", gerencia_id: "ger-de", diretoria_id: "dir-de" },
+      currentDiretoriaId: "dir-de",
+      currentDiretoriaSigla: "DE",
+      diretoriasMap,
+      gerenciasMap,
+    });
+    expect(legadoIndeterminado).toBeNull();
   });
 });
 

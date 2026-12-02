@@ -51,8 +51,15 @@ import {
   Legend,
   ResponsiveContainer,
 } from "recharts";
-import { PlanItem, ServicoItem, Diretoria, SolicitacaoStatus } from "@/types/plan";
+import { PlanItem, ServicoItem, Diretoria, Gerencia, SolicitacaoStatus } from "@/types/plan";
 import { getTotalDiretoriaBudget, getTotalGerenciaBudget } from "@/lib/adminBudgetConfig";
+import {
+  classifySolicitacaoOrigin,
+  formatTransferOriginLabel,
+  resolveItemTransferOrigin,
+  stripTransferOriginTags,
+  TransferOriginInfo,
+} from "@/lib/transferOrigin";
 
 interface DiretoriaVisaoGerencialProps {
   diretoria: Diretoria;
@@ -62,6 +69,10 @@ interface DiretoriaVisaoGerencialProps {
   servicosData: ServicoItem[];
   servicosCatalogoSet: Set<string>;
   orcamentoConfig?: any;
+  diretoriasMap?: Record<string, Partial<Diretoria>>;
+  gerenciasMap?: Record<string, Partial<Gerencia>>;
+  originByItemId?: Record<string, TransferOriginInfo>;
+  createdItemIds?: Set<string>;
   onBack: () => void;
 }
 
@@ -174,11 +185,16 @@ export function DiretoriaVisaoGerencial({
   servicosData,
   servicosCatalogoSet,
   orcamentoConfig,
+  diretoriasMap,
+  gerenciasMap,
+  originByItemId,
+  createdItemIds,
   onBack,
 }: DiretoriaVisaoGerencialProps) {
   const [selectedGerenciaFilter, setSelectedGerenciaFilter] = useState<string>("todas");
   const [selectedGerenciaDetail, setSelectedGerenciaDetail] = useState<any | null>(null);
   const [detailSearchTerm, setDetailSearchTerm] = useState<string>("");
+  const [detailOriginFilter, setDetailOriginFilter] = useState<"todos" | "transferidos" | "nativos">("todos");
   const [detailActiveTab, setDetailActiveTab] = useState<string>("aquisicoes");
 
   const siglaUpper = (diretoria?.sigla || "").toUpperCase();
@@ -771,12 +787,49 @@ export function DiretoriaVisaoGerencial({
     return gerenciaMatrix.filter((g) => g.id === selectedGerenciaFilter || g.sigla === selectedGerenciaFilter);
   }, [gerenciaMatrix, selectedGerenciaFilter]);
 
-  // Filtros de busca no modal de detalhamento
+  // Filtros de busca e origem no modal de detalhamento
+  const modalAquisicoesOriginCounts = useMemo(() => {
+    const list = selectedGerenciaDetail?.aquisicaoItems || [];
+    let transferidos = 0;
+    let nativos = 0;
+    for (const item of list) {
+      const kind = classifySolicitacaoOrigin({
+        item,
+        currentDiretoriaId: diretoria?.id,
+        currentDiretoriaSigla: siglaUpper,
+        diretoriasMap,
+        gerenciasMap,
+        originByItemId,
+        createdItemIds,
+      });
+      if (kind === "TRANSFERIDO") transferidos += 1;
+      else if (kind === "NATIVO") nativos += 1;
+    }
+    return { total: list.length, transferidos, nativos };
+  }, [selectedGerenciaDetail, diretoria?.id, siglaUpper, diretoriasMap, gerenciasMap, originByItemId, createdItemIds]);
+
   const filteredModalAquisicoes = useMemo(() => {
     if (!selectedGerenciaDetail?.aquisicaoItems) return [];
+    let list = selectedGerenciaDetail.aquisicaoItems;
+
+    if (detailOriginFilter !== "todos") {
+      list = list.filter((item: any) => {
+        const kind = classifySolicitacaoOrigin({
+          item,
+          currentDiretoriaId: diretoria?.id,
+          currentDiretoriaSigla: siglaUpper,
+          diretoriasMap,
+          gerenciasMap,
+          originByItemId,
+          createdItemIds,
+        });
+        return detailOriginFilter === "transferidos" ? kind === "TRANSFERIDO" : kind === "NATIVO";
+      });
+    }
+
     const term = detailSearchTerm.trim().toLowerCase();
-    if (!term) return selectedGerenciaDetail.aquisicaoItems;
-    return selectedGerenciaDetail.aquisicaoItems.filter((item: any) => {
+    if (!term) return list;
+    return list.filter((item: any) => {
       return (
         String(item.codigo).toLowerCase().includes(term) ||
         String(item.descricao || "").toLowerCase().includes(term) ||
@@ -788,7 +841,7 @@ export function DiretoriaVisaoGerencial({
         String(item.diretoria || "").toLowerCase().includes(term)
       );
     });
-  }, [selectedGerenciaDetail, detailSearchTerm]);
+  }, [selectedGerenciaDetail, detailSearchTerm, detailOriginFilter, diretoria?.id, siglaUpper, diretoriasMap, gerenciasMap, originByItemId, createdItemIds]);
 
   const filteredModalServicosExistentes = useMemo(() => {
     if (!selectedGerenciaDetail?.servicosExistentes) return [];
@@ -1884,6 +1937,36 @@ export function DiretoriaVisaoGerencial({
 
           {/* Conteúdo Aba 1: Aquisições */}
           <TabsContent value="aquisicoes" className="m-0 p-4 space-y-4 max-h-[500px] overflow-y-auto">
+            {modalAquisicoesOriginCounts.total > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5 gap-0.5">
+                  <Button
+                    variant={detailOriginFilter === "todos" ? "secondary" : "ghost"}
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => setDetailOriginFilter("todos")}
+                  >
+                    Todos ({modalAquisicoesOriginCounts.total})
+                  </Button>
+                  <Button
+                    variant={detailOriginFilter === "transferidos" ? "default" : "ghost"}
+                    size="sm"
+                    className={`h-7 px-2.5 text-xs ${detailOriginFilter === "transferidos" ? "bg-blue-600 hover:bg-blue-700 text-white" : "text-blue-700 hover:bg-blue-50"}`}
+                    onClick={() => setDetailOriginFilter("transferidos")}
+                  >
+                    Transferidos ({modalAquisicoesOriginCounts.transferidos})
+                  </Button>
+                  <Button
+                    variant={detailOriginFilter === "nativos" ? "default" : "ghost"}
+                    size="sm"
+                    className={`h-7 px-2.5 text-xs ${detailOriginFilter === "nativos" ? "bg-emerald-600 hover:bg-emerald-700 text-white" : "text-emerald-700 hover:bg-emerald-50"}`}
+                    onClick={() => setDetailOriginFilter("nativos")}
+                  >
+                    Nativos ({modalAquisicoesOriginCounts.nativos})
+                  </Button>
+                </div>
+              </div>
+            )}
             {filteredModalAquisicoes.length === 0 ? (
               <div className="text-center py-12 bg-slate-50/50 rounded-xl border border-dashed border-slate-200">
                 <ShoppingCart className="h-8 w-8 text-slate-300 mx-auto mb-2" />
@@ -1928,9 +2011,48 @@ export function DiretoriaVisaoGerencial({
                         </td>
                         <td className="px-3.5 py-2.5">
                           <span className="font-semibold text-slate-900 block">{item.descricao}</span>
-                          {item.observacao && (
+                          {(() => {
+                            const originLabel = formatTransferOriginLabel(
+                              resolveItemTransferOrigin({
+                                id: item.id,
+                                observacao: item.observacao,
+                                diretoriaOrigemId: item.diretoria_origem_id,
+                                diretoriasMap,
+                                gerenciasMap,
+                                originByItemId,
+                              })
+                            );
+                            if (originLabel) {
+                              return (
+                                <span
+                                  className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[10px] font-medium text-white leading-tight mt-0.5"
+                                  title={originLabel}
+                                >
+                                  {originLabel}
+                                </span>
+                              );
+                            }
+                            const originKind = classifySolicitacaoOrigin({
+                              item,
+                              currentDiretoriaId: diretoria?.id,
+                              currentDiretoriaSigla: siglaUpper,
+                              diretoriasMap,
+                              gerenciasMap,
+                              originByItemId,
+                              createdItemIds,
+                            });
+                            if (originKind === "NATIVO") {
+                              return (
+                                <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-medium text-emerald-700 leading-tight mt-0.5">
+                                  Origem: Nativo
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
+                          {stripTransferOriginTags(item.observacao) && (
                             <span className="text-[10px] text-slate-500 italic block mt-0.5">
-                              Obs: {item.observacao}
+                              Obs: {stripTransferOriginTags(item.observacao)}
                             </span>
                           )}
                           {item.justificativaRejeicao && (

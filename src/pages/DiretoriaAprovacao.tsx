@@ -11,7 +11,8 @@ import { PlanItem, SolicitacaoStatus, ServicoItem, GrauPrioridade, Diretoria, Ge
 import { useMaterialDescriptions } from "@/hooks/useMaterialDescriptions";
 import { useActivityRestrictions } from "@/hooks/useActivityRestrictions";
 import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos } from "@/lib/services";
-import { buildTransferOriginMapFromLogs, buildTransferOriginTag, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin } from "@/lib/transferOrigin";
+import { buildTransferOriginMapFromLogs, buildTransferOriginTag, classifySolicitacaoOrigin, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin } from "@/lib/transferOrigin";
+import { buildMaterialMetadataFromLogs, resolveSolicitacaoMaterial } from "@/lib/materialIdentification";
 import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/common/BulkActionDialogs";
 import { ServicoEditDialog, AquisicaoEditDialog } from "@/components/common/ItemEditDialogs";
 import { DesfazerTransferenciaDialog } from "@/components/common/DesfazerTransferenciaDialog";
@@ -93,7 +94,7 @@ const DiretoriaAprovacao = () => {
   const debouncedServicosRecebidosSearchTerm = useDebounce(servicosRecebidosSearchTerm, 300);
   const [showOnlyComQuantidade, setShowOnlyComQuantidade] = useState(false);
   const [showOnlyZerados, setShowOnlyZerados] = useState(false);
-  const [showOnlyTransferidos, setShowOnlyTransferidos] = useState(false);
+  const [originFilter, setOriginFilter] = useState<"todos" | "transferidos" | "nativos">("todos");
   const [showOnlyTransferidosServicos, setShowOnlyTransferidosServicos] = useState(false);
   const [selectedGerencia, setSelectedGerencia] = useState<string>("todas");
   const [selectedCategoria, setSelectedCategoria] = useState<string>("todas");
@@ -581,17 +582,37 @@ const DiretoriaAprovacao = () => {
     [logsAtividades, diretoriaMap, globalGerenciaMap]
   );
 
+  const materialLogMetadataById = useMemo(
+    () => buildMaterialMetadataFromLogs(logsAtividades),
+    [logsAtividades]
+  );
+
+  const createdItemIdsFromLogs = useMemo(() => {
+    const set = new Set<string>();
+    (logsAtividades as any[]).forEach((log) => {
+      if (log?.acao === "CRIAR" && log?.tabela_afetada === "solicitacoes" && log?.registro_id) {
+        set.add(String(log.registro_id));
+      }
+    });
+    return set;
+  }, [logsAtividades]);
+
+  const catalogoLookupMaps = useMemo(() => {
+    const byCodigo = new Map<number, any>();
+    const byId = new Map<string, any>();
+    (catalogoData as any[]).forEach((c) => {
+      if (c.id) byId.set(String(c.id).toLowerCase(), c);
+      const cCode = Number(c.codigo);
+      if (!isNaN(cCode) && cCode > 0) byCodigo.set(cCode, c);
+    });
+    return { byCodigo, byId };
+  }, [catalogoData]);
+
   // Converter solicitações para o formato de PlanItem (apenas itens enviados para fluxo de aprovação)
   const items: PlanItem[] = useMemo(() => {
     if (!diretoria) return [];
 
-    const catalogoByCodigoMap = new Map<number, any>();
-    const catalogoByIdMap = new Map<string, any>();
-    (catalogoData as any[]).forEach((c) => {
-      if (c.id) catalogoByIdMap.set(String(c.id).toLowerCase(), c);
-      const cCode = Number(c.codigo);
-      if (!isNaN(cCode) && cCode > 0) catalogoByCodigoMap.set(cCode, c);
-    });
+    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap } = catalogoLookupMaps;
 
     return solicitacoes
       .filter((s: any) =>
@@ -602,18 +623,18 @@ const DiretoriaAprovacao = () => {
         )
       )
       .map((s: any) => {
-        const rawCode = s.codigo ?? s.item?.codigo ?? 0;
-        const codigo = Number(rawCode) || 0;
-        const catItem = (codigo > 0 ? catalogoByCodigoMap.get(codigo) : undefined) || (s.item_id ? catalogoByIdMap.get(String(s.item_id).toLowerCase()) : undefined) || s.item;
-        const descFromMap = codigo > 0 ? (materialDescriptions[String(codigo)] || "") : "";
-        const rawDesc = catItem?.descricao || s.descricao || s.item?.descricao || "";
-        const isDescUnspecified = !rawDesc || rawDesc.trim().toLowerCase() === "diversos" || rawDesc.trim().toLowerCase() === "material não especificado";
-        const descricao = !isDescUnspecified
-          ? rawDesc
-          : (descFromMap || "Não identificado");
-        const categoriaItem = catItem?.categoria || ((typeof s.categoria === "string" && s.categoria.trim().length > 0 && s.categoria !== "diversos")
-          ? s.categoria
-          : (s.item?.categoria || "MATERIAIS DE CUSTEIO"));
+        const resolvedMaterial = resolveSolicitacaoMaterial({
+          solicitacao: s,
+          catalogoById: catalogoByIdMap,
+          catalogoByCodigo: catalogoByCodigoMap,
+          materialDescriptions,
+          logMetadataById: materialLogMetadataById,
+          defaultCategoria: "MATERIAIS DE CUSTEIO",
+        });
+        const codigo = resolvedMaterial.codigo;
+        const catItem = resolvedMaterial.catItem;
+        const descricao = resolvedMaterial.descricao || "Não identificado";
+        const categoriaItem = resolvedMaterial.categoria;
         const trueRequesterDiretoriaId = globalGerenciaMap[s.gerencia_id]?.diretoria_id || s.diretoria_id;
         
         const diretoriaOrcamentariaIdRaw = getBudgetOwnerDiretoriaId(
@@ -650,7 +671,7 @@ const DiretoriaAprovacao = () => {
           gerencia: resolvedGerencia,
           prioridade: s.prioridade || "Média",
           qtdEstimada: parseSafeNumber(s.qtd_estimada !== undefined ? s.qtd_estimada : (s.qtdEstimada || 0), 0),
-          unidade: catItem?.unidade || s.unidade || s.item?.unidade || "un",
+          unidade: resolvedMaterial.unidade,
           valorUnitario: valUnit,
           observacao: s.observacao || "",
           status: s.status as SolicitacaoStatus,
@@ -661,14 +682,18 @@ const DiretoriaAprovacao = () => {
           isOrcamentoCompartilhado: diretoriaSolicitante?.id !== diretoriaOrcamentariaId,
           gerencia_id: s.gerencia_id,
           diretoria_id: s.diretoria_id,
+          tipo_origem: s.tipo_origem ?? null,
+          diretoria_origem_id: s.diretoria_origem_id ?? null,
+          diretoria_destino_id: s.diretoria_destino_id ?? null,
         };
       });
-  }, [solicitacoes, diretoria, globalGerenciaMap, orcamentoConfig, diretoriaMap, categoryBudgetOwnersFromDb, materialDescriptions, gerenciaMap, catalogoData, siglaUpper]);
+  }, [solicitacoes, diretoria, globalGerenciaMap, orcamentoConfig, diretoriaMap, categoryBudgetOwnersFromDb, materialDescriptions, gerenciaMap, catalogoLookupMaps, materialLogMetadataById, siglaUpper]);
 
   // Itens adicionados diretamente pela diretoria (rascunho, editáveis)
   const itensProprios: PlanItem[] = useMemo(() => {
     if (!diretoria) return [];
 
+    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap } = catalogoLookupMaps;
     const solicitacoesRascunho = [...solicitacoes]
       .filter((s: any) => s.status === "rascunho")
       .sort((a: any, b: any) => {
@@ -677,17 +702,20 @@ const DiretoriaAprovacao = () => {
         return aTime - bTime;
       });
 
-    const latestByCodigo = new Map<number, PlanItem>();
+    const latestByKey = new Map<string, PlanItem>();
 
     solicitacoesRascunho.forEach((s: any) => {
-      const rawCode = s.codigo ?? s.item?.codigo ?? 0;
-      const codigo = Number(rawCode) || 0;
-      const descFromMap = codigo > 0 ? (materialDescriptions[String(codigo)] || "") : "";
-      const rawDesc = s.descricao || s.item?.descricao || "";
-      const isDescUnspecified = !rawDesc || rawDesc.trim().toLowerCase() === "diversos" || rawDesc.trim().toLowerCase() === "material não especificado";
-      const descricao = !isDescUnspecified
-        ? rawDesc
-        : (descFromMap || "Não identificado");
+      const resolvedMaterial = resolveSolicitacaoMaterial({
+        solicitacao: s,
+        catalogoById: catalogoByIdMap,
+        catalogoByCodigo: catalogoByCodigoMap,
+        materialDescriptions,
+        logMetadataById: materialLogMetadataById,
+        defaultCategoria: "MATERIAIS DE CUSTEIO",
+      });
+      const codigo = resolvedMaterial.codigo;
+      const catItem = resolvedMaterial.catItem;
+      const descricao = resolvedMaterial.descricao || "Não identificado";
       const resolvedGerProprio = 
         (globalGerenciaMap[s.gerencia_id]?.sigla && globalGerenciaMap[s.gerencia_id]?.sigla !== "N/A" ? globalGerenciaMap[s.gerencia_id]?.sigla : undefined) ||
         (gerenciaMap[s.gerencia_id] && gerenciaMap[s.gerencia_id] !== "N/A" ? gerenciaMap[s.gerencia_id] : undefined) ||
@@ -697,16 +725,17 @@ const DiretoriaAprovacao = () => {
         diretoriaMap[s.diretoria_id]?.sigla ||
         siglaUpper;
 
-      latestByCodigo.set(codigo, {
+      const dedupKey = codigo > 0 ? `cod-${codigo}` : `id-${s.id || Math.random()}`;
+      latestByKey.set(dedupKey, {
         id: s.id,
         codigo,
         descricao,
-        categoria: (typeof s.categoria === "string" && s.categoria.trim().length > 0 && s.categoria !== "diversos") ? s.categoria : (s.item?.categoria || "MATERIAIS DE CUSTEIO"),
+        categoria: resolvedMaterial.categoria,
         gerencia: resolvedGerProprio,
         prioridade: s.prioridade || "Média",
         qtdEstimada: parseSafeNumber(s.qtd_estimada !== undefined ? s.qtd_estimada : (s.qtdEstimada || 0), 0),
-        unidade: s.unidade || s.item?.unidade || "un",
-        valorUnitario: parseSafeNumber(s.valor_unitario !== undefined ? s.valor_unitario : (s.item?.valor_unitario || 0), 0),
+        unidade: resolvedMaterial.unidade,
+        valorUnitario: parseSafeNumber(catItem?.valor_unitario !== undefined && Number(catItem?.valor_unitario) > 0 ? catItem.valor_unitario : (s.valor_unitario !== undefined ? s.valor_unitario : (s.item?.valor_unitario || 0)), 0),
         observacao: s.observacao || "",
         status: s.status as SolicitacaoStatus,
         justificativaRejeicao: "",
@@ -714,8 +743,8 @@ const DiretoriaAprovacao = () => {
       });
     });
 
-    return Array.from(latestByCodigo.values());
-  }, [solicitacoes, diretoria, globalGerenciaMap, gerenciaMap, diretoriaMap, materialDescriptions, siglaUpper]);
+    return Array.from(latestByKey.values());
+  }, [solicitacoes, diretoria, globalGerenciaMap, gerenciaMap, diretoriaMap, materialDescriptions, catalogoLookupMaps, materialLogMetadataById, siglaUpper]);
 
   const formatCurrency = (value: any) => {
     const num = parseSafeNumber(value, 0);
@@ -729,6 +758,7 @@ const DiretoriaAprovacao = () => {
 
   const catalogItems: PlanItem[] = useMemo(() => {
     return catalogoData.map((item: any) => ({
+      id: item.id,
       codigo: Number(item.codigo) || 0,
       descricao: item.descricao,
       categoria: item.categoria || "MATERIAIS DE CUSTEIO",
@@ -779,8 +809,32 @@ const DiretoriaAprovacao = () => {
     if (showOnlyComQuantidade) {
       filtered = filtered.filter((i) => i.qtdEstimada > 0);
     }
-    if (showOnlyTransferidos) {
-      filtered = filtered.filter((i) => Boolean(i.observacao && i.observacao.includes("[Transferido")));
+    if (originFilter === "transferidos") {
+      filtered = filtered.filter(
+        (i) =>
+          classifySolicitacaoOrigin({
+            item: i,
+            currentDiretoriaId: diretoria?.id,
+            currentDiretoriaSigla: siglaUpper,
+            diretoriasMap: diretoriaMap,
+            gerenciasMap: globalGerenciaMap,
+            originByItemId: transferOriginByItemId,
+            createdItemIds: createdItemIdsFromLogs,
+          }) === "TRANSFERIDO"
+      );
+    } else if (originFilter === "nativos") {
+      filtered = filtered.filter(
+        (i) =>
+          classifySolicitacaoOrigin({
+            item: i,
+            currentDiretoriaId: diretoria?.id,
+            currentDiretoriaSigla: siglaUpper,
+            diretoriasMap: diretoriaMap,
+            gerenciasMap: globalGerenciaMap,
+            originByItemId: transferOriginByItemId,
+            createdItemIds: createdItemIdsFromLogs,
+          }) === "NATIVO"
+      );
     }
     const term = debouncedRecebidosSearchTerm.trim().toLowerCase();
     if (term) {
@@ -796,7 +850,7 @@ const DiretoriaAprovacao = () => {
       });
     }
     return filtered;
-  }, [items, selectedGerencia, selectedCategoria, showOnlyComQuantidade, showOnlyZerados, showOnlyTransferidos, debouncedRecebidosSearchTerm]);
+  }, [items, selectedGerencia, selectedCategoria, showOnlyComQuantidade, showOnlyZerados, originFilter, diretoria?.id, siglaUpper, diretoriaMap, globalGerenciaMap, transferOriginByItemId, createdItemIdsFromLogs, debouncedRecebidosSearchTerm]);
 
   const recebidosTabCounts = useMemo(() => {
     const base = filteredItems;
@@ -1741,9 +1795,24 @@ const DiretoriaAprovacao = () => {
     }
   }, [selectedGerencia, categoriasRecebidosDisponiveis, selectedCategoria]);
 
-  const countTransferidos = useMemo(() => {
-    return items.filter(i => Boolean(i.observacao && i.observacao.includes("[Transferido"))).length;
-  }, [items]);
+  const { countTransferidos, countNativos } = useMemo(() => {
+    let transferidos = 0;
+    let nativos = 0;
+    for (const item of items) {
+      const kind = classifySolicitacaoOrigin({
+        item,
+        currentDiretoriaId: diretoria?.id,
+        currentDiretoriaSigla: siglaUpper,
+        diretoriasMap: diretoriaMap,
+        gerenciasMap: globalGerenciaMap,
+        originByItemId: transferOriginByItemId,
+        createdItemIds: createdItemIdsFromLogs,
+      });
+      if (kind === "TRANSFERIDO") transferidos += 1;
+      else if (kind === "NATIVO") nativos += 1;
+    }
+    return { countTransferidos: transferidos, countNativos: nativos };
+  }, [items, diretoria?.id, siglaUpper, diretoriaMap, globalGerenciaMap, transferOriginByItemId, createdItemIdsFromLogs]);
 
   const countTransferidosServicos = useMemo(() => {
     return servicosRecebidosPorTipo.filter((s: any) => Boolean(s.observacao && s.observacao.includes("[Transferido"))).length;
@@ -1946,6 +2015,7 @@ const DiretoriaAprovacao = () => {
       periodo_id: periodAtivo.id,
       diretoria_id: diretoria.id,
       gerencia_id: gerenciaIdDestino,
+      item_id: itemCatalogo.id,
       codigo: itemCatalogo.codigo,
       descricao: updates.descricao ?? itemCatalogo.descricao,
       categoria: updates.categoria ?? itemCatalogo.categoria,
@@ -3981,6 +4051,9 @@ const DiretoriaAprovacao = () => {
             gerencia_id: effectiveTargetGerId,
             diretoria_id: finalTargetDirId,
             observacao: novaObs,
+            tipo_origem: "TRANSFERIDO",
+            diretoria_origem_id: sourceDirId || planItem.diretoria_id || null,
+            diretoria_destino_id: finalTargetDirId || null,
           });
         }
 
@@ -5011,6 +5084,10 @@ const DiretoriaAprovacao = () => {
         servicosData={servicosData}
         servicosCatalogoSet={servicosCatalogoSet}
         orcamentoConfig={orcamentoConfig}
+        diretoriasMap={diretoriaMap}
+        gerenciasMap={globalGerenciaMap}
+        originByItemId={transferOriginByItemId}
+        createdItemIds={createdItemIdsFromLogs}
         onBack={() => setSelectedOption(null)}
       />
     );
@@ -6685,17 +6762,43 @@ const DiretoriaAprovacao = () => {
             >
               {showOnlyComQuantidade ? "Mostrando apenas itens com quantidade" : "Filtrar itens com quantidade"}
             </Button>
-            {countTransferidos > 0 && (
+            <div className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5 gap-0.5">
               <Button
-                variant={showOnlyTransferidos ? "default" : "outline"}
+                variant={originFilter === "todos" ? "secondary" : "ghost"}
                 size="sm"
-                className="gap-2 text-amber-700 dark:text-amber-400 border-amber-300 dark:border-amber-700 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                onClick={() => setShowOnlyTransferidos(!showOnlyTransferidos)}
-                title="Filtrar apenas itens transferidos"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => {
+                  setOriginFilter("todos");
+                  setCurrentPage(1);
+                }}
               >
-                🔄 {showOnlyTransferidos ? "Mostrando apenas transferidos" : `Transferidos (${countTransferidos})`}
+                Todos ({items.length})
               </Button>
-            )}
+              <Button
+                variant={originFilter === "transferidos" ? "default" : "ghost"}
+                size="sm"
+                className={`h-7 px-2.5 text-xs gap-1 ${originFilter === "transferidos" ? "bg-blue-600 hover:bg-blue-700 text-white" : "text-blue-700 hover:bg-blue-50"}`}
+                onClick={() => {
+                  setOriginFilter("transferidos");
+                  setCurrentPage(1);
+                }}
+                title="Filtrar apenas itens transferidos de outra Diretoria"
+              >
+                Transferidos ({countTransferidos})
+              </Button>
+              <Button
+                variant={originFilter === "nativos" ? "default" : "ghost"}
+                size="sm"
+                className={`h-7 px-2.5 text-xs gap-1 ${originFilter === "nativos" ? "bg-emerald-600 hover:bg-emerald-700 text-white" : "text-emerald-700 hover:bg-emerald-50"}`}
+                onClick={() => {
+                  setOriginFilter("nativos");
+                  setCurrentPage(1);
+                }}
+                title="Filtrar apenas itens nativos da própria Diretoria"
+              >
+                Nativos ({countNativos})
+              </Button>
+            </div>
             <Button
               variant="outline"
               size="sm"
@@ -7007,19 +7110,39 @@ const DiretoriaAprovacao = () => {
                               resolveItemTransferOrigin({
                                 id: item.id,
                                 observacao: item.observacao,
+                                diretoriaOrigemId: item.diretoria_origem_id,
                                 diretoriasMap: diretoriaMap,
                                 gerenciasMap: globalGerenciaMap,
                                 originByItemId: transferOriginByItemId,
                               })
                             );
-                            return originLabel ? (
-                              <span
-                                className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[11px] font-medium text-white leading-tight mt-0.5 max-w-full truncate"
-                                title={originLabel}
-                              >
-                                {originLabel}
-                              </span>
-                            ) : null;
+                            if (originLabel) {
+                              return (
+                                <span
+                                  className="inline-flex items-center rounded-full bg-blue-600 border border-blue-700 px-2 py-0.5 text-[11px] font-medium text-white leading-tight mt-0.5 max-w-full truncate"
+                                  title={originLabel}
+                                >
+                                  {originLabel}
+                                </span>
+                              );
+                            }
+                            const originKind = classifySolicitacaoOrigin({
+                              item,
+                              currentDiretoriaId: diretoria?.id,
+                              currentDiretoriaSigla: siglaUpper,
+                              diretoriasMap: diretoriaMap,
+                              gerenciasMap: globalGerenciaMap,
+                              originByItemId: transferOriginByItemId,
+                              createdItemIds: createdItemIdsFromLogs,
+                            });
+                            if (originKind === "NATIVO") {
+                              return (
+                                <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700 leading-tight mt-0.5">
+                                  Origem: Nativo
+                                </span>
+                              );
+                            }
+                            return null;
                           })()}
                           <p className="text-xs text-muted-foreground">{item.categoria}</p>
                         </td>
