@@ -47,6 +47,7 @@ import {
   updateServicoCatalogoAdmin,
   deleteServicoCatalogoAdmin,
   deleteServicosCatalogoBulkAdmin,
+  getCategoriasPersonalizadas,
   getDiretorias,
   getGerenciasByDiretoria,
   getTodasGerencias,
@@ -283,11 +284,26 @@ export function AdminServicosControl() {
     return { totalPages, currentPage, paginatedItems, totalFiltered: sortedItems.length };
   }, [sortedItems, currentPage]);
 
+  const { data: categoriasPersonalizadas = [] } = useQuery({
+    queryKey: ["categorias-personalizadas"],
+    queryFn: getCategoriasPersonalizadas,
+    staleTime: 60 * 1000,
+  });
+
   const tiposContratacaoDisponiveis = useMemo(() => {
     const set = new Set<string>(["Novo", "Renovação", "Prorrogação", "Contínuo", "Outros"]);
     (servicos as any[]).forEach((s) => {
       if (s.tipo_contratacao && String(s.tipo_contratacao).trim()) {
         set.add(String(s.tipo_contratacao).trim());
+      }
+    });
+    (categoriasPersonalizadas || []).forEach((c) => {
+      if (
+        (c.modulo === "servicos_existentes" || c.modulo === "novos_servicos") &&
+        c.atributo === "categorias" &&
+        c.nome.trim()
+      ) {
+        set.add(c.nome.trim());
       }
     });
     if (editFormData?.tipo_contratacao && editFormData.tipo_contratacao.trim()) {
@@ -297,7 +313,7 @@ export function AdminServicosControl() {
       set.add(formData.tipo_contratacao.trim());
     }
     return Array.from(set);
-  }, [servicos, editFormData?.tipo_contratacao, formData?.tipo_contratacao]);
+  }, [servicos, categoriasPersonalizadas, editFormData?.tipo_contratacao, formData?.tipo_contratacao]);
 
   const summary = useMemo(() => {
     const totalItens = servicosDaCategoria.length;

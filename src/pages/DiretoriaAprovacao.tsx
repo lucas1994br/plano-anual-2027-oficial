@@ -10,7 +10,7 @@ import { AccessCodeScreen } from "@/components/ui/AccessCodeScreen";
 import { PlanItem, SolicitacaoStatus, ServicoItem, GrauPrioridade, Diretoria, Gerencia } from "@/types/plan";
 import { useMaterialDescriptions } from "@/hooks/useMaterialDescriptions";
 import { useActivityRestrictions } from "@/hooks/useActivityRestrictions";
-import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos } from "@/lib/services";
+import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos, desfazerTransferenciaAquisicao } from "@/lib/services";
 import { buildTransferOriginMapFromLogs, buildTransferOriginTag, classifySolicitacaoOrigin, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin, stripTransferOriginTags } from "@/lib/transferOrigin";
 import { buildMaterialMetadataFromLogs, resolveSolicitacaoMaterial } from "@/lib/materialIdentification";
 import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/common/BulkActionDialogs";
@@ -105,6 +105,7 @@ const DiretoriaAprovacao = () => {
   const [bulkEditAquisicaoOpen, setBulkEditAquisicaoOpen] = useState(false);
   const [bulkEditServicosOpen, setBulkEditServicosOpen] = useState(false);
   const [isBulkUpdating, setIsBulkUpdating] = useState(false);
+  const [isUndoingSelected, setIsUndoingSelected] = useState(false);
   const [editingBulkOwn, setEditingBulkOwn] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
 
@@ -1794,6 +1795,128 @@ const DiretoriaAprovacao = () => {
       }
     }
   }, [selectedGerencia, categoriasRecebidosDisponiveis, selectedCategoria]);
+
+  const selectedTransferredItems = useMemo(() => {
+    if (selectedItems.size === 0) return [];
+    return items.filter(
+      (i) =>
+        Boolean(i.id && selectedItems.has(i.id)) &&
+        classifySolicitacaoOrigin({
+          item: i,
+          currentDiretoriaId: diretoria?.id,
+          currentDiretoriaSigla: siglaUpper,
+          diretoriasMap: diretoriaMap,
+          gerenciasMap: globalGerenciaMap,
+          originByItemId: transferOriginByItemId,
+          createdItemIds: createdItemIdsFromLogs,
+        }) === "TRANSFERIDO"
+    );
+  }, [items, selectedItems, diretoria?.id, siglaUpper, diretoriaMap, globalGerenciaMap, transferOriginByItemId, createdItemIdsFromLogs]);
+
+  const handleDesfazerCategoriaSelecionados = async () => {
+    if (selectedTransferredItems.length === 0 || isUndoingSelected) return;
+
+    const confirmou =
+      typeof window !== "undefined" && window.confirm
+        ? window.confirm(
+            `Deseja realmente desfazer a transferência de ${selectedTransferredItems.length} item(ns) selecionado(s)?\nOs itens retornarão para a Diretoria de origem.`
+          )
+        : true;
+    if (!confirmou) return;
+
+    setIsUndoingSelected(true);
+    try {
+      const groups = new Map<
+        string,
+        {
+          sourceDiretoriaId?: string;
+          origemSigla?: string;
+          incluirCustoFinanceiro: boolean;
+          ids: string[];
+          categorias: Set<string>;
+        }
+      >();
+
+      for (const item of selectedTransferredItems) {
+        if (!item.id) continue;
+        const originInfo = resolveItemTransferOrigin({
+          id: item.id,
+          observacao: item.observacao,
+          diretoriaOrigemId: item.diretoria_origem_id,
+          diretoriasMap: diretoriaMap,
+          gerenciasMap: globalGerenciaMap,
+          originByItemId: transferOriginByItemId,
+        });
+        const originSigla = originInfo?.diretoriaSigla || originInfo?.sigla || "";
+        const sourceDirId =
+          item.diretoria_origem_id ||
+          (originSigla ? diretoriaMap[originSigla]?.id : undefined);
+        const obsLower = String(item.observacao || "").toLowerCase();
+        const isSemCusto = obsLower.includes("sem custo");
+        const incluirCustoFinanceiro = !isSemCusto;
+        const key = `${sourceDirId || originSigla || "origem"}:${incluirCustoFinanceiro}`;
+
+        const group = groups.get(key) || {
+          sourceDiretoriaId: sourceDirId,
+          origemSigla: originSigla || undefined,
+          incluirCustoFinanceiro,
+          ids: [],
+          categorias: new Set<string>(),
+        };
+        group.ids.push(item.id);
+        if (item.categoria) group.categorias.add(item.categoria);
+        groups.set(key, group);
+      }
+
+      let totalDesfeitos = 0;
+      const revertedIds = new Set<string>();
+      const sourceDirIdsToInvalidate = new Set<string>();
+
+      for (const group of groups.values()) {
+        const res = await desfazerTransferenciaAquisicao({
+          categorias: Array.from(group.categorias),
+          sourceDiretoriaId: group.sourceDiretoriaId,
+          targetDiretoriaIds: diretoria?.id ? [diretoria.id] : [],
+          incluirCustoFinanceiro: group.incluirCustoFinanceiro,
+          origemSigla: group.origemSigla,
+          solicitacaoIds: group.ids,
+        });
+        totalDesfeitos += res.count;
+        group.ids.forEach((id) => revertedIds.add(id));
+        if (res.restoredToDiretoria) {
+          sourceDirIdsToInvalidate.add(res.restoredToDiretoria);
+        }
+      }
+
+      queryClient.setQueryData(solicitacoesQueryKey, (old: any) =>
+        Array.isArray(old) ? old.filter((row: any) => !revertedIds.has(String(row?.id))) : old
+      );
+      setSelectedItems(new Set());
+
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["solicitacoes"] }),
+        queryClient.invalidateQueries({ queryKey: ["solicitacoes-diretoria"] }),
+        queryClient.invalidateQueries({ queryKey: ["logs-transferencia-origem"] }),
+        ...Array.from(sourceDirIdsToInvalidate).map((dirId) =>
+          queryClient.invalidateQueries({ queryKey: ["solicitacoes-diretoria", dirId] })
+        ),
+      ]);
+
+      toast({
+        title: "Transferência desfeita",
+        description: `${totalDesfeitos} item(ns) selecionado(s) retornado(s) para a Diretoria de origem.`,
+      });
+    } catch (error: any) {
+      console.error("Erro ao desfazer categoria dos itens selecionados:", error);
+      toast({
+        title: "Erro ao desfazer",
+        description: error?.message || "Não foi possível desfazer a transferência dos itens selecionados.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsUndoingSelected(false);
+    }
+  };
 
   const { countTransferidos, countNativos } = useMemo(() => {
     let transferidos = 0;
@@ -7021,6 +7144,28 @@ const DiretoriaAprovacao = () => {
                     >
                       <Undo2 className="h-4 w-4" />
                       Devolver para Rascunho ({selectedItems.size})
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="gap-2 text-blue-600 border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+                      onClick={() => handleOpenBulkTransferDialog("aquisicao_recebidos")}
+                      disabled={selectedItems.size === 0 || isPeriodExpired}
+                      title="Transferir categoria dos itens selecionados"
+                    >
+                      <ArrowRightLeft className="h-4 w-4" />
+                      Transferir Categoria ({selectedItems.size})
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="gap-2 text-amber-700 border-amber-300 hover:bg-amber-50 hover:text-amber-800"
+                      onClick={handleDesfazerCategoriaSelecionados}
+                      disabled={selectedTransferredItems.length === 0 || isPeriodExpired || isUndoingSelected}
+                      title="Desfazer transferência dos itens selecionados"
+                    >
+                      {isUndoingSelected ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />}
+                      Desfazer Categoria ({selectedTransferredItems.length})
                     </Button>
                   </>
                 )}

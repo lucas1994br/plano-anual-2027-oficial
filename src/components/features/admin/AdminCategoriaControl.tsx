@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/table";
 import { toast } from "sonner";
 import getItensCatalogo, {
+  cadastrarCategoriaPersonalizada,
+  getCategoriasPersonalizadas,
   getPeriodosAtivos,
   getServicosByPeriodo,
   getServicosCatalogo,
@@ -46,6 +48,7 @@ import {
   CategoriaModuloScope,
   findInconsistentCategoriaGroups,
   isNovoServicoRecord,
+  normalizeCategoriaKey,
 } from "@/lib/categoriaAdmin";
 
 export function AdminCategoriaControl() {
@@ -65,6 +68,10 @@ export function AdminCategoriaControl() {
   const [modalSourceCategories, setModalSourceCategories] = useState<string[]>([]);
   const [modalTargetCategoria, setModalTargetCategoria] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [newCategoriaNome, setNewCategoriaNome] = useState("");
+  const [isCreating, setIsCreating] = useState(false);
 
   const { data: periodos = [] } = useQuery<any[]>({
     queryKey: ["periodos-ativos"],
@@ -100,6 +107,12 @@ export function AdminCategoriaControl() {
     queryKey: ["servicos-periodo-admin-cat", periodoAtivoId],
     queryFn: () => (periodoAtivoId ? getServicosByPeriodo({ periodoId: periodoAtivoId }) : Promise.resolve([])),
     enabled: Boolean(periodoAtivoId),
+    staleTime: 60 * 1000,
+  });
+
+  const { data: categoriasPersonalizadas = [] } = useQuery({
+    queryKey: ["categorias-personalizadas"],
+    queryFn: getCategoriasPersonalizadas,
     staleTime: 60 * 1000,
   });
 
@@ -160,8 +173,25 @@ export function AdminCategoriaControl() {
     };
     const catalogCategories = currentCatalogItems.map(extractField);
     const recordCategories = currentRecords.map(extractField);
-    return buildCategoriaSummaries({ catalogCategories, recordCategories });
-  }, [currentCatalogItems, currentRecords, modulo, atributo]);
+    const baseSummaries = buildCategoriaSummaries({ catalogCategories, recordCategories });
+
+    const existingNames = new Set(baseSummaries.map((s) => s.nome.trim().toUpperCase()));
+    const customForScope = (categoriasPersonalizadas || []).filter(
+      (c) => c.modulo === modulo && c.atributo === atributo && !existingNames.has(c.nome.trim().toUpperCase())
+    );
+
+    if (customForScope.length === 0) return baseSummaries;
+
+    return [
+      ...baseSummaries,
+      ...customForScope.map((c) => ({
+        nome: c.nome,
+        catalogoCount: 0,
+        registrosCount: 0,
+        totalCount: 0,
+      })),
+    ].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+  }, [currentCatalogItems, currentRecords, modulo, atributo, categoriasPersonalizadas]);
 
   const inconsistentGroups = useMemo(
     () => findInconsistentCategoriaGroups(categorySummaries),
@@ -417,6 +447,39 @@ export function AdminCategoriaControl() {
     }
   };
 
+  const handleCreateCategoria = async () => {
+    const nome = newCategoriaNome.trim();
+    if (!nome) {
+      toast.error(`Informe o nome da nova ${fieldLabel.toLowerCase()}.`);
+      return;
+    }
+
+    const key = normalizeCategoriaKey(nome);
+    const duplicada = categorySummaries.find((c) => normalizeCategoriaKey(c.nome) === key);
+    if (duplicada) {
+      toast.error(`Já existe um registro equivalente cadastrado: "${duplicada.nome}".`);
+      return;
+    }
+
+    setIsCreating(true);
+    try {
+      await cadastrarCategoriaPersonalizada({
+        nome,
+        modulo,
+        atributo,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["categorias-personalizadas"] });
+      toast.success(`${fieldLabel} "${nome}" cadastrada com sucesso!`);
+      setNewCategoriaNome("");
+      setCreateModalOpen(false);
+    } catch (err: any) {
+      console.error("Erro ao cadastrar categoria:", err);
+      toast.error(err?.message || `Erro ao cadastrar ${fieldLabel.toLowerCase()}.`);
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
   const isLoading = isLoadingCatalogoAq || isLoadingSols || isLoadingCatalogoServ || isLoadingServs;
   const isServicosModulo = modulo !== "aquisicao";
   const fieldLabel =
@@ -465,19 +528,32 @@ export function AdminCategoriaControl() {
             Corrija e padronize categorias, tipos de contratação e unidades para Aquisição, Serviços Existentes e Novos Serviços. As alterações atualizam o catálogo, solicitações das Diretorias/Gerências e o banco de dados.
           </p>
         </div>
-        <Button
-          className="bg-blue-600 hover:bg-blue-700 text-white shrink-0 gap-1.5"
-          onClick={() => {
-            if (visao === "itens" && selectedItemKeys.size > 0) {
-              openModalForItems();
-            } else {
-              openModalForCategories(Array.from(selectedCategories));
-            }
-          }}
-        >
-          <Plus className="h-4 w-4" />
-          Alterar {fieldLabel}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            variant="outline"
+            className="border-blue-300 text-blue-700 hover:bg-blue-50 gap-1.5"
+            onClick={() => {
+              setNewCategoriaNome("");
+              setCreateModalOpen(true);
+            }}
+          >
+            <Plus className="h-4 w-4" />
+            Cadastrar {fieldLabel}
+          </Button>
+          <Button
+            className="bg-blue-600 hover:bg-blue-700 text-white gap-1.5"
+            onClick={() => {
+              if (visao === "itens" && selectedItemKeys.size > 0) {
+                openModalForItems();
+              } else {
+                openModalForCategories(Array.from(selectedCategories));
+              }
+            }}
+          >
+            <Pencil className="h-4 w-4" />
+            Alterar {fieldLabel}
+          </Button>
+        </div>
       </Card>
 
       {/* Seletor de módulo */}
@@ -919,6 +995,66 @@ export function AdminCategoriaControl() {
                 </>
               ) : (
                 "Aplicar Alteração"
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal de cadastro de nova categoria / unidade */}
+      <Dialog open={createModalOpen} onOpenChange={(open) => !isCreating && setCreateModalOpen(open)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Cadastrar {fieldLabel} — {moduloLabel}</DialogTitle>
+            <DialogDescription>
+              Adicione um novo valor padrão para {moduloLabel}. Ele ficará disponível imediatamente na listagem e nos formulários do painel administrativo.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            <div className="space-y-2">
+              <label className="text-sm font-medium text-foreground">
+                Nome da nova {fieldLabel.toLowerCase()} *
+              </label>
+              <Input
+                value={newCategoriaNome}
+                onChange={(e) => setNewCategoriaNome(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && newCategoriaNome.trim() && !isCreating) {
+                    e.preventDefault();
+                    handleCreateCategoria();
+                  }
+                }}
+                placeholder={
+                  atributo === "unidades"
+                    ? isServicosModulo
+                      ? "Ex: GESL"
+                      : "Ex: UND"
+                    : modulo === "aquisicao"
+                    ? "Ex: MATERIAIS DE SEGURANÇA"
+                    : "Ex: Renovação"
+                }
+                autoFocus
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCreateModalOpen(false)} disabled={isCreating}>
+              Cancelar
+            </Button>
+            <Button
+              className="bg-blue-600 hover:bg-blue-700 text-white"
+              onClick={handleCreateCategoria}
+              disabled={isCreating || !newCategoriaNome.trim()}
+            >
+              {isCreating ? (
+                <>
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  Cadastrando...
+                </>
+              ) : (
+                `Cadastrar ${fieldLabel}`
               )}
             </Button>
           </DialogFooter>

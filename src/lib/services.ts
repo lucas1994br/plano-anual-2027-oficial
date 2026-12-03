@@ -2,7 +2,7 @@
 import { supabase } from "./supabaseClient.ts";
 export { supabase };
 import * as gs from "./googleSheetsClient.ts";
-import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, TransferOriginType } from "./transferOrigin.ts";
+import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, stripTransferOriginTags, TransferOriginType } from "./transferOrigin.ts";
 import { isNovoServicoRecord } from "./categoriaAdmin.ts";
 import { resolveSolicitacaoMaterial } from "./materialIdentification.ts";
 
@@ -6272,29 +6272,21 @@ export async function desfazerTransferenciaAquisicao(params: {
     if (idsParaReverter.length > 0) {
       if (incluirCustoFinanceiro) {
         const now = new Date().toISOString();
-        if (logItensOrigemInfo && logItensOrigemInfo.length > 0) {
-          const infoMap = new Map(logItensOrigemInfo.map((i: any) => [String(i.id), i]));
-          const bulkUpdates = idsParaReverter.map((sId: string) => {
-            const info = infoMap.get(String(sId));
-            return {
-              id: sId,
-              gerencia_id: info?.gerencia_id || gerenciaOrigemId,
-              diretoria_id: info?.diretoria_id || finalSourceDirId,
-              status: info?.status || "aprovado",
-              updated_at: now,
-            };
-          });
-          ops.push(gs.gsUpdateSolicitacoesBulkData(bulkUpdates));
-        } else {
-          const bulkUpdates = idsParaReverter.map((sId: string) => ({
+        const infoMap = new Map(logItensOrigemInfo.map((i: any) => [String(i.id), i]));
+        const bulkUpdates = idsParaReverter.map((sId: string) => {
+          const info = infoMap.get(String(sId));
+          return {
             id: sId,
-            gerencia_id: gerenciaOrigemId,
-            diretoria_id: finalSourceDirId,
-            status: "aprovado",
+            gerencia_id: info?.gerencia_id || gerenciaOrigemId,
+            diretoria_id: info?.diretoria_id || finalSourceDirId,
+            status: info?.status || "aprovado",
+            tipo_origem: "NATIVO",
+            diretoria_origem_id: null,
+            diretoria_destino_id: null,
             updated_at: now,
-          }));
-          ops.push(gs.gsUpdateSolicitacoesBulkData(bulkUpdates));
-        }
+          };
+        });
+        ops.push(gs.gsUpdateSolicitacoesBulkData(bulkUpdates));
       } else {
         ops.push(gs.gsDeleteSolicitacoesBulk(idsParaReverter));
       }
@@ -6365,43 +6357,43 @@ export async function desfazerTransferenciaAquisicao(params: {
   // SUPORTE AO SUPABASE
   if (idsParaReverter.length > 0) {
     if (incluirCustoFinanceiro) {
-      if (logItensOrigemInfo && logItensOrigemInfo.length > 0) {
-        const infoMap = new Map(logItensOrigemInfo.map((i: any) => [String(i.id), i]));
-        await Promise.all(
-          idsParaReverter.map(async (sId) => {
-            const info = infoMap.get(String(sId));
-            try {
-              await supabase
-                .from("solicitacoes")
-                .update({
-                  diretoria_id: info?.diretoria_id || finalSourceDirId,
-                  gerencia_id: info?.gerencia_id || gerenciaOrigemId,
-                  status: info?.status || "aprovado",
-                  updated_at: new Date().toISOString(),
-                })
-                .eq("id", sId);
-            } catch (e) {
-              console.warn("Aviso ao restaurar item individual no Supabase:", e);
-            }
-          })
-        );
-      } else {
-        for (let i = 0; i < idsParaReverter.length; i += 100) {
-          const chunk = idsParaReverter.slice(i, i + 100);
+      const infoMap = new Map((logItensOrigemInfo || []).map((i: any) => [String(i.id), i]));
+      const { data: currentRows } = await supabase
+        .from("solicitacoes")
+        .select("id, observacao, gerencia_id")
+        .in("id", idsParaReverter);
+      const currentById = new Map((currentRows || []).map((r: any) => [String(r.id), r]));
+      const gersOrigemIds = new Set(gersOrigem.map((g: any) => String(g.id)));
+
+      await Promise.all(
+        idsParaReverter.map(async (sId) => {
+          const info = infoMap.get(String(sId));
+          const cur = currentById.get(String(sId));
+          const curGerId = cur?.gerencia_id ? String(cur.gerencia_id) : "";
+          const restoredGerId =
+            info?.gerencia_id ||
+            (curGerId && gersOrigemIds.has(curGerId) ? curGerId : gerenciaOrigemId);
+          const cleanObs = cur?.observacao ? stripTransferOriginTags(cur.observacao) : undefined;
+          const payload: Record<string, any> = {
+            diretoria_id: info?.diretoria_id || finalSourceDirId,
+            gerencia_id: restoredGerId,
+            status: info?.status || "aprovado",
+            tipo_origem: "NATIVO",
+            diretoria_origem_id: null,
+            diretoria_destino_id: null,
+            ...(cleanObs !== undefined ? { observacao: cleanObs || null } : {}),
+            updated_at: new Date().toISOString(),
+          };
           try {
-            await supabase
-              .from("solicitacoes")
-              .update({
-                diretoria_id: finalSourceDirId,
-                status: "aprovado",
-                updated_at: new Date().toISOString(),
-              })
-              .in("id", chunk);
-          } catch (errSupabase) {
-            console.warn("Erro ao atualizar lote de solicitacoes no Supabase:", errSupabase);
+            const { error } = await supabase.from("solicitacoes").update(payload).eq("id", sId);
+            if (error && isMissingOriginColumnError(error)) {
+              await supabase.from("solicitacoes").update(stripOriginColumns(payload)).eq("id", sId);
+            }
+          } catch (e) {
+            console.warn("Aviso ao restaurar item individual no Supabase:", e);
           }
-        }
-      }
+        })
+      );
     } else {
       for (let i = 0; i < idsParaReverter.length; i += 100) {
         const chunk = idsParaReverter.slice(i, i + 100);
@@ -7087,6 +7079,148 @@ export async function updateServicosUnidadeBulk(params: {
   }).catch((e) => console.warn("Erro ao registrar log de unidade serviços:", e));
 
   return { catalogUpdated, servicosUpdated };
+}
+
+export interface CustomCategoriaItem {
+  nome: string;
+  modulo: "aquisicao" | "servicos_existentes" | "novos_servicos";
+  atributo: "categorias" | "unidades";
+}
+
+const CUSTOM_CATEGORIAS_STORAGE_KEY = "pac_categorias_personalizadas";
+
+function readCustomCategoriasStorage(): CustomCategoriaItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(CUSTOM_CATEGORIAS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomCategoriasStorage(items: CustomCategoriaItem[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(CUSTOM_CATEGORIAS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function getCategoriasPersonalizadas(): Promise<CustomCategoriaItem[]> {
+  const fromStorage = readCustomCategoriasStorage();
+  const merged = new Map<string, CustomCategoriaItem>();
+
+  const addItem = (item: CustomCategoriaItem) => {
+    const nome = String(item.nome || "").trim();
+    if (!nome) return;
+    const key = `${item.modulo}:${item.atributo}:${nome.toUpperCase()}`;
+    if (!merged.has(key)) {
+      merged.set(key, {
+        nome,
+        modulo: item.modulo || "aquisicao",
+        atributo: item.atributo || "categorias",
+      });
+    }
+  };
+
+  fromStorage.forEach(addItem);
+
+  if (!gs.isGoogleSheetsActive()) {
+    try {
+      const { data, error } = await supabase
+        .from("categoria_item")
+        .select("nome, descricao, ativa")
+        .eq("ativa", true);
+
+      if (!error && Array.isArray(data)) {
+        data.forEach((row: any) => {
+          let modulo: CustomCategoriaItem["modulo"] = "aquisicao";
+          let atributo: CustomCategoriaItem["atributo"] = "categorias";
+          if (row.descricao) {
+            try {
+              const meta = JSON.parse(row.descricao);
+              if (meta?.modulo === "servicos_existentes" || meta?.modulo === "novos_servicos" || meta?.modulo === "aquisicao") {
+                modulo = meta.modulo;
+              }
+              if (meta?.atributo === "unidades" || meta?.atributo === "categorias") {
+                atributo = meta.atributo;
+              }
+            } catch {
+              // ignore plain text descriptions
+            }
+          }
+          addItem({ nome: String(row.nome || ""), modulo, atributo });
+        });
+      }
+    } catch (err) {
+      console.warn("Aviso ao consultar categoria_item:", err);
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
+export async function cadastrarCategoriaPersonalizada(params: {
+  nome: string;
+  modulo: "aquisicao" | "servicos_existentes" | "novos_servicos";
+  atributo: "categorias" | "unidades";
+}): Promise<CustomCategoriaItem> {
+  const nome = String(params.nome || "").trim();
+  if (!nome) {
+    throw new Error("Informe o nome da categoria.");
+  }
+
+  const novoItem: CustomCategoriaItem = {
+    nome,
+    modulo: params.modulo,
+    atributo: params.atributo,
+  };
+
+  const current = readCustomCategoriasStorage();
+  const existsInStorage = current.some(
+    (c) =>
+      c.modulo === novoItem.modulo &&
+      c.atributo === novoItem.atributo &&
+      c.nome.trim().toUpperCase() === nome.toUpperCase()
+  );
+  if (!existsInStorage) {
+    writeCustomCategoriasStorage([...current, novoItem]);
+  }
+
+  if (!gs.isGoogleSheetsActive()) {
+    try {
+      const { error } = await supabase
+        .from("categoria_item")
+        .upsert(
+          [
+            {
+              nome,
+              descricao: JSON.stringify({ modulo: novoItem.modulo, atributo: novoItem.atributo }),
+              ativa: true,
+            },
+          ],
+          { onConflict: "nome" }
+        );
+      if (error) {
+        console.warn("Aviso ao salvar em categoria_item:", error);
+      }
+    } catch (err) {
+      console.warn("Aviso ao persistir categoria_item:", err);
+    }
+  }
+
+  await registrarLogAtividade("CRIAR", "categoria_item", nome, {
+    acao: "cadastrar_categoria",
+    modulo: novoItem.modulo,
+    atributo: novoItem.atributo,
+    nome,
+  }).catch((e) => console.warn("Erro ao registrar log de cadastro de categoria:", e));
+
+  return novoItem;
 }
 
 export async function desfazerTransferenciaServicos(params: {

@@ -41,6 +41,7 @@ import {
   updateItemCatalogoAdmin,
   deleteItemCatalogoAdmin,
   deleteItensCatalogoBulkAdmin,
+  getCategoriasPersonalizadas,
   getDiretorias,
   getTodasGerencias,
   transferirCategoriaAquisicao,
@@ -138,6 +139,12 @@ export function AdminCatalogItemControl() {
     staleTime: 5 * 60 * 1000,
   });
 
+  const { data: categoriasPersonalizadas = [] } = useQuery({
+    queryKey: ["categorias-personalizadas"],
+    queryFn: getCategoriasPersonalizadas,
+    staleTime: 60 * 1000,
+  });
+
   // Estado do diálogo de transferência
   const [transferDialog, setTransferDialog] = useState<{
     open: boolean;
@@ -197,6 +204,11 @@ export function AdminCatalogItemControl() {
     CATEGORIAS_ITEM_PREDEFINIDAS.forEach(c => {
       if (c && c.trim()) set.add(c.trim());
     });
+    (categoriasPersonalizadas || []).forEach((c) => {
+      if (c.modulo === "aquisicao" && c.atributo === "categorias" && c.nome.trim()) {
+        set.add(c.nome.trim());
+      }
+    });
     if (editFormData?.categoria && editFormData.categoria.trim()) {
       set.add(editFormData.categoria.trim());
     }
@@ -204,13 +216,18 @@ export function AdminCatalogItemControl() {
       set.add(novoItem.categoria.trim());
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR"));
-  }, [categoriasCatalogo, editFormData?.categoria, novoItem?.categoria]);
+  }, [categoriasCatalogo, categoriasPersonalizadas, editFormData?.categoria, novoItem?.categoria]);
 
   const todasUnidadesDisponiveis = useMemo(() => {
     const set = new Set<string>();
     UNIDADES_ITEM_PREDEFINIDAS.forEach(u => set.add(u));
     uniqueItens.forEach((i) => {
       if (i.unidade && i.unidade.trim()) set.add(i.unidade.trim().toUpperCase());
+    });
+    (categoriasPersonalizadas || []).forEach((c) => {
+      if (c.modulo === "aquisicao" && c.atributo === "unidades" && c.nome.trim()) {
+        set.add(c.nome.trim().toUpperCase());
+      }
     });
     if (editFormData?.unidade && editFormData.unidade.trim()) {
       set.add(editFormData.unidade.trim().toUpperCase());
@@ -219,7 +236,7 @@ export function AdminCatalogItemControl() {
       set.add(novoItem.unidade.trim().toUpperCase());
     }
     return Array.from(set).sort();
-  }, [uniqueItens, editFormData?.unidade, novoItem?.unidade]);
+  }, [uniqueItens, categoriasPersonalizadas, editFormData?.unidade, novoItem?.unidade]);
 
   const gerenciasAlvo = useMemo(() => {
     if (!transferDialog.targetDiretoriaId) return todasGerencias;
