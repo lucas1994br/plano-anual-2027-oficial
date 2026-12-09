@@ -7,6 +7,8 @@ import { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent } from "@/comp
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -196,6 +198,11 @@ export function DiretoriaVisaoGerencial({
   const [detailSearchTerm, setDetailSearchTerm] = useState<string>("");
   const [detailOriginFilter, setDetailOriginFilter] = useState<"todos" | "transferidos" | "nativos">("todos");
   const [detailActiveTab, setDetailActiveTab] = useState<string>("aquisicoes");
+  const [pdfSelectorOpen, setPdfSelectorOpen] = useState(false);
+  const [pdfExportSource, setPdfExportSource] = useState<"matrix" | "detail">("matrix");
+  const [pdfMainType, setPdfMainType] = useState<"aquisicoes" | "servicos">("aquisicoes");
+  const [pdfServicoSubType, setPdfServicoSubType] = useState<"servicos_existentes" | "servicos_novos">("servicos_existentes");
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
   const siglaUpper = (diretoria?.sigla || "").toUpperCase();
 
@@ -1251,20 +1258,70 @@ export function DiretoriaVisaoGerencial({
   };
 
   // Exportar Detalhamento da Gerência/Diretoria para PDF
-  const handleExportDetailPDF = async () => {
-    if (!selectedGerenciaDetail) return;
+  const getPdfDataForSource = (source: "matrix" | "detail") => {
+    if (source === "detail" && selectedGerenciaDetail) {
+      return {
+        sigla: selectedGerenciaDetail.sigla || "",
+        nome: selectedGerenciaDetail.nome || "",
+        aquisicoes: filteredModalAquisicoes,
+        servicosExistentes: filteredModalServicosExistentes,
+        servicosNovos: filteredModalServicosNovos,
+        isDetail: true,
+      };
+    }
+
+    const filterLabel =
+      selectedGerenciaFilter !== "todas" ? selectedGerenciaFilter : `DIRETORIA ${siglaUpper}`;
+    const filterObj =
+      selectedGerenciaFilter !== "todas"
+        ? filteredMatrix.find((g) => g.id === selectedGerenciaFilter || g.sigla === selectedGerenciaFilter)
+        : null;
+
+    return {
+      sigla: filterObj?.sigla || filterLabel,
+      nome: filterObj?.nome || `${diretoria?.nome || siglaUpper} (Visão Gerencial)`,
+      aquisicoes: filteredMatrix.flatMap((g) => g.aquisicaoItems || []),
+      servicosExistentes: filteredMatrix.flatMap((g) => g.servicosExistentes || []),
+      servicosNovos: filteredMatrix.flatMap((g) => g.servicosNovos || []),
+      isDetail: false,
+    };
+  };
+
+  const openPdfSelectorModal = (source: "matrix" | "detail") => {
+    setPdfExportSource(source);
+    if (source === "detail") {
+      if (detailActiveTab === "servicos_existentes") {
+        setPdfMainType("servicos");
+        setPdfServicoSubType("servicos_existentes");
+      } else if (detailActiveTab === "servicos_novos") {
+        setPdfMainType("servicos");
+        setPdfServicoSubType("servicos_novos");
+      } else {
+        setPdfMainType("aquisicoes");
+      }
+    } else {
+      setPdfMainType("aquisicoes");
+    }
+    setPdfSelectorOpen(true);
+  };
+
+  const handleExportDetailPDF = async (
+    reportType: "aquisicoes" | "servicos_existentes" | "servicos_novos" = "aquisicoes"
+  ) => {
+    const sourceData = getPdfDataForSource(pdfExportSource);
+    setIsGeneratingPdf(true);
     try {
       const { jsPDF } = await import("jspdf");
       const autoTableModule = await import("jspdf-autotable");
       const autoTable = autoTableModule.default;
 
       const doc = new jsPDF({ orientation: "landscape", format: "a4" });
-      const gSigla = selectedGerenciaDetail.sigla || "";
-      const gNome = selectedGerenciaDetail.nome || "";
+      const gSigla = sourceData.sigla || "";
+      const gNome = sourceData.nome || "";
       const originFilterLabel =
-        detailOriginFilter === "transferidos"
+        sourceData.isDetail && detailOriginFilter === "transferidos"
           ? "Transferidos"
-          : detailOriginFilter === "nativos"
+          : sourceData.isDetail && detailOriginFilter === "nativos"
           ? "Nativos"
           : "Todos";
 
@@ -1292,41 +1349,70 @@ export function DiretoriaVisaoGerencial({
         return kind === "NATIVO" ? "Origem: Nativo" : "-";
       };
 
-      // Cabeçalho Principal
-      doc.setFontSize(14);
-      doc.setTextColor(15, 23, 42);
-      doc.text(`Detalhamento de Solicitações - ${gSigla} (${gNome})`, 14, 14);
+      const aquisicoes = sourceData.aquisicoes;
+      const servExistentes = sourceData.servicosExistentes;
+      const servNovos = sourceData.servicosNovos;
 
-      doc.setFontSize(8.5);
-      doc.setTextColor(100, 116, 139);
-      doc.text(
-        `Plano Anual 2027 | Diretoria ${siglaUpper} | Filtro Aquisições: ${originFilterLabel} | Gerado em: ${new Date().toLocaleString("pt-BR")}`,
-        14,
-        20
-      );
-
-      const aquisicoes = filteredModalAquisicoes;
       const totalValAqFiltered = aquisicoes.reduce(
         (acc: number, cur: any) => acc + (cur.valorTotal || cur.qtdEstimada * cur.valorUnitario || 0),
         0
       );
+      const totalValSeFiltered = servExistentes.reduce((acc: number, cur: any) => acc + (cur.valor || 0), 0);
+      const totalValSnFiltered = servNovos.reduce((acc: number, cur: any) => acc + (cur.valor || 0), 0);
 
-      // Linha de Resumo
-      doc.setFontSize(8);
-      doc.setTextColor(30, 41, 59);
+      const reportTitleMap = {
+        aquisicoes: "Relatório de Aquisições",
+        servicos_existentes: "Relatório de Serviços Existentes",
+        servicos_novos: "Relatório de Novos Serviços",
+      };
+
+      // Cabeçalho Principal
+      doc.setFontSize(14);
+      doc.setTextColor(15, 23, 42);
+      doc.text(`${reportTitleMap[reportType]} - ${gSigla} (${gNome})`, 14, 14);
+
+      doc.setFontSize(8.5);
+      doc.setTextColor(100, 116, 139);
+      const subtitleFilter =
+        reportType === "aquisicoes" && sourceData.isDetail
+          ? ` | Filtro Aquisições: ${originFilterLabel}`
+          : "";
       doc.text(
-        `Total de Solicitações: ${selectedGerenciaDetail.totalSolicitacoes || 0}  |  Aquisições (${originFilterLabel}): ${aquisicoes.length} itens (${formatCurrency(totalValAqFiltered)})  |  Serv. Existentes: ${selectedGerenciaDetail.servicosExistentes?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosExistentes || 0)})  |  Novos Serviços: ${selectedGerenciaDetail.servicosNovos?.length || 0} serv. (${formatCurrency(selectedGerenciaDetail.valorServicosNovos || 0)})  |  VALOR TOTAL GERAL: ${formatCurrency(selectedGerenciaDetail.valorTotalGeral || 0)}`,
+        `Plano Anual 2027 | Diretoria ${siglaUpper}${subtitleFilter} | Gerado em: ${new Date().toLocaleString("pt-BR")}`,
         14,
-        26
+        20
       );
+
+      // Linha de Resumo específica do relatório selecionado
+      doc.setFontSize(8.5);
+      doc.setTextColor(30, 41, 59);
+      if (reportType === "aquisicoes") {
+        doc.text(
+          `Aquisições (${originFilterLabel}): ${aquisicoes.length} item(ns)  |  Valor Total: ${formatCurrency(totalValAqFiltered)}`,
+          14,
+          26
+        );
+      } else if (reportType === "servicos_existentes") {
+        doc.text(
+          `Serviços Existentes: ${servExistentes.length} serviço(s)  |  Valor Total: ${formatCurrency(totalValSeFiltered)}`,
+          14,
+          26
+        );
+      } else {
+        doc.text(
+          `Novos Serviços: ${servNovos.length} serviço(s)  |  Valor Total: ${formatCurrency(totalValSnFiltered)}`,
+          14,
+          26
+        );
+      }
 
       let currentY = 32;
 
-      // 1. Tabela de Aquisições
-      if (aquisicoes.length > 0) {
+      // 1. Tabela de Aquisições (somente se selecionado Aquisições)
+      if (reportType === "aquisicoes" && aquisicoes.length > 0) {
         doc.setFontSize(10);
         doc.setTextColor(29, 78, 216);
-        doc.text(`1. Aquisições (${originFilterLabel}: ${aquisicoes.length} itens - Total: ${formatCurrency(totalValAqFiltered)})`, 14, currentY);
+        doc.text(`Aquisições (${originFilterLabel}: ${aquisicoes.length} itens - Total: ${formatCurrency(totalValAqFiltered)})`, 14, currentY);
         currentY += 4;
 
         const aqHeaders = ["Gerência", "ID_DIR", "Código", "Descrição do Item", "Origem", "Categoria", "Unid.", "Qtd", "Valor Unit.", "Valor Total", "Prioridade", "Status", "Observação"];
@@ -1379,21 +1465,13 @@ export function DiretoriaVisaoGerencial({
             12: { halign: "left", cellWidth: 26 },
           },
         });
-
-        currentY = (doc as any).lastAutoTable.finalY + 10;
       }
 
-      // 2. Tabela de Serviços Existentes
-      const servExistentes = selectedGerenciaDetail.servicosExistentes || [];
-      if (servExistentes.length > 0) {
-        if (currentY > 165) {
-          doc.addPage();
-          currentY = 16;
-        }
-
+      // 2. Tabela de Serviços Existentes (somente se selecionado Serviços Existentes)
+      if (reportType === "servicos_existentes" && servExistentes.length > 0) {
         doc.setFontSize(10);
         doc.setTextColor(4, 120, 87);
-        doc.text(`2. Serviços Existentes (${servExistentes.length} serviços - Total: ${formatCurrency(selectedGerenciaDetail.valorServicosExistentes || 0)})`, 14, currentY);
+        doc.text(`Serviços Existentes (${servExistentes.length} serviços - Total: ${formatCurrency(totalValSeFiltered)})`, 14, currentY);
         currentY += 4;
 
         const seHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Serviço", "Tipo Contratação", "Contrato / Contratada", "Valor Estimado / Dotação", "Prioridade", "Status"];
@@ -1438,21 +1516,13 @@ export function DiretoriaVisaoGerencial({
             8: { halign: "center", cellWidth: 20 },
           },
         });
-
-        currentY = (doc as any).lastAutoTable.finalY + 10;
       }
 
-      // 3. Tabela de Novos Serviços
-      const servNovos = selectedGerenciaDetail.servicosNovos || [];
-      if (servNovos.length > 0) {
-        if (currentY > 165) {
-          doc.addPage();
-          currentY = 16;
-        }
-
+      // 3. Tabela de Novos Serviços (somente se selecionado Novos Serviços)
+      if (reportType === "servicos_novos" && servNovos.length > 0) {
         doc.setFontSize(10);
         doc.setTextColor(109, 40, 217);
-        doc.text(`3. Novos Serviços (${servNovos.length} novos serviços - Total: ${formatCurrency(selectedGerenciaDetail.valorServicosNovos || 0)})`, 14, currentY);
+        doc.text(`Novos Serviços (${servNovos.length} novos serviços - Total: ${formatCurrency(totalValSnFiltered)})`, 14, currentY);
         currentY += 4;
 
         const snHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Novo Serviço", "Justificativa da Demanda", "Tipo Contratação", "Previsão Início", "Estimativa de Valor", "Prioridade", "Status"];
@@ -1515,11 +1585,20 @@ export function DiretoriaVisaoGerencial({
       }
 
       const fileSafeSigla = gSigla.toLowerCase().replace(/[^a-z0-9]/g, "_");
+      const fileTypeSuffix =
+        reportType === "aquisicoes"
+          ? "aquisicoes"
+          : reportType === "servicos_existentes"
+          ? "servicos_existentes"
+          : "novos_servicos";
       doc.save(
-        `detalhamento_${fileSafeSigla}_plano_2027_${new Date().toISOString().split("T")[0]}.pdf`
+        `${fileTypeSuffix}_${fileSafeSigla}_plano_2027_${new Date().toISOString().split("T")[0]}.pdf`
       );
+      setPdfSelectorOpen(false);
     } catch (error) {
-      console.error("Erro ao exportar PDF do detalhamento:", error);
+      console.error("Erro ao exportar PDF:", error);
+    } finally {
+      setIsGeneratingPdf(false);
     }
   };
 
@@ -1971,7 +2050,7 @@ export function DiretoriaVisaoGerencial({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={handleExportDetailPDF}
+                  onClick={() => openPdfSelectorModal("detail")}
                   className="bg-white hover:bg-rose-50 hover:text-rose-800 hover:border-rose-300 text-slate-700 border-slate-300 shadow-2xs gap-1.5 rounded-lg font-medium px-3 h-9 text-xs transition-colors"
                   title="Exportar relatório completo desta unidade para PDF (.pdf)"
                 >
@@ -2358,7 +2437,7 @@ export function DiretoriaVisaoGerencial({
             <Button
               variant="outline"
               size="sm"
-              onClick={handleExportDetailPDF}
+              onClick={() => openPdfSelectorModal("detail")}
               className="bg-white hover:bg-rose-50 hover:text-rose-800 hover:border-rose-300 text-slate-700 border-slate-300 h-8 px-3 rounded-lg text-xs font-medium gap-1.5"
               title="Exportar detalhamento desta unidade para PDF (.pdf)"
             >
@@ -2442,7 +2521,7 @@ export function DiretoriaVisaoGerencial({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={handleExportPDF}
+                  onClick={() => openPdfSelectorModal("matrix")}
                   className="bg-white hover:bg-slate-100 text-slate-800 border-slate-200 shadow-sm gap-2 rounded-lg font-medium px-3.5 py-1.5 h-9 transition-colors"
                   title="Exportar Visão Gerencial para PDF"
                 >
@@ -2851,7 +2930,7 @@ export function DiretoriaVisaoGerencial({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={handleExportPDF}
+                    onClick={() => openPdfSelectorModal("matrix")}
                     className="bg-white hover:bg-slate-50 text-slate-800 border-slate-200 shadow-sm gap-2 rounded-lg font-medium px-3 py-1.5 h-9 transition-colors"
                   >
                     <FileDown className="h-4 w-4 text-slate-700" />
@@ -3111,6 +3190,195 @@ export function DiretoriaVisaoGerencial({
         </div>
 
         
+        {pdfSelectorOpen && (() => {
+          const pdfPreviewData = getPdfDataForSource(pdfExportSource);
+          const selectedCount =
+            pdfMainType === "aquisicoes"
+              ? pdfPreviewData.aquisicoes.length
+              : pdfServicoSubType === "servicos_existentes"
+              ? pdfPreviewData.servicosExistentes.length
+              : pdfPreviewData.servicosNovos.length;
+
+          return (
+            <Dialog
+              open={pdfSelectorOpen}
+              onOpenChange={(open) => {
+                if (!isGeneratingPdf) setPdfSelectorOpen(open);
+              }}
+            >
+              <DialogContent className="sm:max-w-lg">
+                <DialogHeader>
+                  <DialogTitle className="flex items-center gap-2 text-slate-900">
+                    <FileDown className="h-5 w-5 text-rose-600" />
+                    Selecionar Relatório PDF — Visão Gerencial
+                  </DialogTitle>
+                  <DialogDescription>
+                    Escolha o tipo de relatório que deseja gerar para{" "}
+                    <span className="font-semibold text-slate-800">
+                      {pdfPreviewData.sigla}
+                    </span>
+                    {pdfPreviewData.isDetail && detailOriginFilter !== "todos"
+                      ? ` (filtro: ${detailOriginFilter === "transferidos" ? "Transferidos" : "Nativos"})`
+                      : ""}
+                    .
+                  </DialogDescription>
+                </DialogHeader>
+
+                <div className="space-y-3 py-2">
+                  {/* Opção 1: PDF de Aquisições */}
+                  <button
+                    type="button"
+                    disabled={isGeneratingPdf}
+                    onClick={() => setPdfMainType("aquisicoes")}
+                    className={cn(
+                      "w-full text-left rounded-xl border p-4 transition-all flex items-start gap-3",
+                      pdfMainType === "aquisicoes"
+                        ? "border-blue-500 bg-blue-50/70 ring-1 ring-blue-500/30"
+                        : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60"
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg",
+                        pdfMainType === "aquisicoes"
+                          ? "bg-blue-600 text-white"
+                          : "bg-slate-100 text-slate-600"
+                      )}
+                    >
+                      <ShoppingCart className="h-4 w-4" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-sm text-slate-900">
+                          PDF de Aquisições
+                        </span>
+                        <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                          {pdfPreviewData.aquisicoes.length} item(ns)
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Gera o relatório em PDF contendo apenas os itens de aquisição.
+                      </p>
+                    </div>
+                  </button>
+
+                  {/* Opção 2: PDF de Serviços */}
+                  <div
+                    className={cn(
+                      "w-full rounded-xl border p-4 transition-all",
+                      pdfMainType === "servicos"
+                        ? "border-emerald-500 bg-emerald-50/50 ring-1 ring-emerald-500/30"
+                        : "border-slate-200 bg-white hover:border-slate-300"
+                    )}
+                  >
+                    <button
+                      type="button"
+                      disabled={isGeneratingPdf}
+                      onClick={() => setPdfMainType("servicos")}
+                      className="w-full text-left flex items-start gap-3"
+                    >
+                      <div
+                        className={cn(
+                          "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg",
+                          pdfMainType === "servicos"
+                            ? "bg-emerald-600 text-white"
+                            : "bg-slate-100 text-slate-600"
+                        )}
+                      >
+                        <Wrench className="h-4 w-4" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-sm text-slate-900">
+                            PDF de Serviços
+                          </span>
+                          <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                            {pdfPreviewData.servicosExistentes.length + pdfPreviewData.servicosNovos.length} serv.
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1">
+                          Selecione abaixo entre Serviços Existentes ou Novos Serviços.
+                        </p>
+                      </div>
+                    </button>
+
+                    {pdfMainType === "servicos" && (
+                      <div className="mt-3 pl-12 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={isGeneratingPdf}
+                          onClick={() => setPdfServicoSubType("servicos_existentes")}
+                          className={cn(
+                            "rounded-lg border px-3 py-2.5 text-left transition-all flex items-center justify-between gap-2",
+                            pdfServicoSubType === "servicos_existentes"
+                              ? "border-emerald-600 bg-white text-emerald-900 shadow-sm ring-1 ring-emerald-500/30"
+                              : "border-slate-200 bg-white/70 text-slate-700 hover:bg-white"
+                          )}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Wrench className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                            <span className="text-xs font-semibold truncate">
+                              Serviços Existentes
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-medium text-slate-600 shrink-0">
+                            {pdfPreviewData.servicosExistentes.length}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isGeneratingPdf}
+                          onClick={() => setPdfServicoSubType("servicos_novos")}
+                          className={cn(
+                            "rounded-lg border px-3 py-2.5 text-left transition-all flex items-center justify-between gap-2",
+                            pdfServicoSubType === "servicos_novos"
+                              ? "border-purple-600 bg-white text-purple-900 shadow-sm ring-1 ring-purple-500/30"
+                              : "border-slate-200 bg-white/70 text-slate-700 hover:bg-white"
+                          )}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Sparkles className="h-3.5 w-3.5 text-purple-600 shrink-0" />
+                            <span className="text-xs font-semibold truncate">
+                              Novos Serviços
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-medium text-slate-600 shrink-0">
+                            {pdfPreviewData.servicosNovos.length}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <DialogFooter className="gap-2 sm:gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={isGeneratingPdf}
+                    onClick={() => setPdfSelectorOpen(false)}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={isGeneratingPdf || selectedCount === 0}
+                    onClick={() =>
+                      handleExportDetailPDF(
+                        pdfMainType === "aquisicoes" ? "aquisicoes" : pdfServicoSubType
+                      )
+                    }
+                    className="bg-rose-600 hover:bg-rose-700 text-white gap-2"
+                  >
+                    <FileDown className="h-4 w-4" />
+                    {isGeneratingPdf ? "Gerando PDF..." : "Gerar e Baixar PDF"}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          );
+        })()}
       </div>
     </TooltipProvider>
   );
