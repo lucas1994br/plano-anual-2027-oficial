@@ -4,7 +4,7 @@ export { supabase };
 import * as gs from "./googleSheetsClient.ts";
 import { buildTransferOriginTag, mergeTransferOriginIntoObservacao, stripTransferOriginTags, TransferOriginType } from "./transferOrigin.ts";
 import { isNovoServicoRecord } from "./categoriaAdmin.ts";
-import { resolveSolicitacaoMaterial } from "./materialIdentification.ts";
+import { buildCatalogSignature, buildCatalogUniqueSignatureMap, hasValidMaterialIdentification, isMeaningfulMaterialText, resolveSolicitacaoMaterial } from "./materialIdentification.ts";
 
 function normalizePeriodo(p: any) {
   if (!p) return p;
@@ -56,6 +56,7 @@ export function formatCurrency(value: any): string {
 // Cache em memória do catálogo de materiais para hidratação defensiva instantânea
 const memoryCatalogById = new Map<string, any>();
 const memoryCatalogByCode = new Map<number, any>();
+const memoryCatalogBySignature = new Map<string, any>();
 let memoryCatalogList: any[] | null = null;
 let memoryCatalogTimestamp = 0;
 
@@ -83,10 +84,27 @@ export function updateCatalogCache(items: any[], isFullList = false) {
     if (it.id) memoryCatalogById.set(String(it.id).trim().toLowerCase(), it);
     const c = Number(it.codigo);
     if (!isNaN(c) && c > 0) memoryCatalogByCode.set(c, it);
+    if (!isFullList && c > 0 && isMeaningfulMaterialText(it.descricao)) {
+      const sig = buildCatalogSignature(it.categoria, it.unidade, it.valor_unitario);
+      if (sig) {
+        if (memoryCatalogBySignature.has(sig)) {
+          const existing = memoryCatalogBySignature.get(sig);
+          if (existing && existing.id !== it.id && Number(existing.codigo) !== c) {
+            memoryCatalogBySignature.set(sig, null);
+          }
+        } else {
+          memoryCatalogBySignature.set(sig, it);
+        }
+      }
+    }
   });
   if (isFullList && items.length > 0) {
     memoryCatalogList = items;
     memoryCatalogTimestamp = Date.now();
+    memoryCatalogBySignature.clear();
+    buildCatalogUniqueSignatureMap(items).forEach((val, key) => {
+      memoryCatalogBySignature.set(key, val);
+    });
   } else {
     memoryCatalogList = null;
   }
@@ -97,6 +115,7 @@ export function removeFromCatalogCache(id?: string, codigo?: number) {
   if (codigo !== undefined && codigo !== null && !isNaN(Number(codigo))) {
     memoryCatalogByCode.delete(Number(codigo));
   }
+  memoryCatalogBySignature.clear();
   memoryCatalogList = null;
 }
 
@@ -109,6 +128,7 @@ function mapDbToPlanItem(s: any): PlanItem {
     solicitacao: s,
     catalogoById: memoryCatalogById,
     catalogoByCodigo: memoryCatalogByCode,
+    catalogoBySignature: memoryCatalogBySignature,
   });
   const catItem = resolved.catItem;
   const code = resolved.codigo;
@@ -1314,8 +1334,27 @@ export async function createSolicitacao(solicitacao: Partial<PlanItem> & {
     diretoria_destino_id: solicitacao.diretoria_destino_id ?? null,
   };
 
+  const resolvedCreate = resolveSolicitacaoMaterial({
+    solicitacao: { ...solicitacao, item_id: itemId },
+    catalogoById: memoryCatalogById,
+    catalogoByCodigo: memoryCatalogByCode,
+    catalogoBySignature: memoryCatalogBySignature,
+  });
+  if (!itemId && resolvedCreate.catItem?.id) {
+    itemId = String(resolvedCreate.catItem.id);
+  }
+  if (!itemId && !hasValidMaterialIdentification(resolvedCreate)) {
+    throw new Error("Não é possível criar solicitação sem código e descrição identificados.");
+  }
+
   if (gs.isGoogleSheetsActive()) {
-    const created = await gs.gsCreateSolicitacao({ ...payload, codigo: solicitacao.codigo, descricao: solicitacao.descricao, categoria: solicitacao.categoria, unidade: solicitacao.unidade });
+    const created = await gs.gsCreateSolicitacao({
+      ...payload,
+      codigo: resolvedCreate.codigo > 0 ? resolvedCreate.codigo : solicitacao.codigo,
+      descricao: isMeaningfulMaterialText(resolvedCreate.descricao) ? resolvedCreate.descricao : solicitacao.descricao,
+      categoria: isMeaningfulMaterialText(resolvedCreate.categoria) ? resolvedCreate.categoria : solicitacao.categoria,
+      unidade: resolvedCreate.unidade || solicitacao.unidade,
+    });
     await registrarLogAtividade("CRIAR", "solicitacoes", created.id, {
       ...payload,
       item_codigo: solicitacao.codigo,
@@ -2627,8 +2666,8 @@ function mapDbToServicoItem(row: any): ServicoItem {
     objeto: row.objeto,
     justificativa: row.justificativa,
     previsaoInicio: row.previsao_inicio ?? row.previsaoInicio,
-    estimativaValor: rawEstimativa !== undefined && rawEstimativa !== null && rawEstimativa !== "" ? Number(rawEstimativa) : 0,
-    dotacaoOrcamentaria: rawDotacao !== undefined && rawDotacao !== null && rawDotacao !== "" ? Number(rawDotacao) : 0,
+    estimativaValor: parseSafeNumber(rawEstimativa, 0),
+    dotacaoOrcamentaria: parseSafeNumber(rawDotacao, 0),
     grauPrioridade: row.grau_prioridade ?? row.grauPrioridade,
     vinculacao: row.vinculacao,
     dependenciaDescricao: row.dependencia_descricao ?? row.dependenciaDescricao,
@@ -2641,7 +2680,7 @@ function mapDbToServicoItem(row: any): ServicoItem {
     gerencia_id: row.gerencia_id,
     diretoria_id: row.diretoria_id,
     periodo_id: row.periodo_id,
-    status: row.status,
+    status: (row.status ? String(row.status).trim().toLowerCase() : "rascunho") as SolicitacaoStatus,
     observacao: row.observacao,
     justificativaRejeicao: row.justificativa_rejeicao ?? row.justificativaRejeicao,
     justificativa_rejeicao: row.justificativa_rejeicao ?? row.justificativaRejeicao,
@@ -5035,7 +5074,8 @@ export async function transferirServicosParaGerenciaBulk(
   targetDiretoriaId?: string,
   origemSigla?: string,
   novoStatus: SolicitacaoStatus = "rascunho",
-  skipLog: boolean = false
+  skipLog: boolean = false,
+  tipoContratacao?: string
 ): Promise<void> {
   if (ids.length === 0) return;
 
@@ -5115,12 +5155,13 @@ export async function transferirServicosParaGerenciaBulk(
     const now = new Date().toISOString();
     const ops: Promise<any>[] = [];
 
-    if (novoStatus && novoStatus !== "rascunho") {
+    if ((novoStatus && novoStatus !== "rascunho") || tipoContratacao) {
       const bulkItems = ids.map((id: string) => ({
         id,
         gerencia_id: finalTargetGerId,
         diretoria_id: targetDirId,
         status: novoStatus,
+        ...(tipoContratacao ? { tipo_contratacao: tipoContratacao } : {}),
         updated_at: now,
       }));
       ops.push(gs.gsUpdateServicosBulkData(bulkItems));
@@ -5149,6 +5190,9 @@ export async function transferirServicosParaGerenciaBulk(
     gerencia_id: finalTargetGerId,
     updated_at: new Date().toISOString(),
   };
+  if (tipoContratacao) {
+    updateData.tipo_contratacao = tipoContratacao;
+  }
   if (novoStatus === "aprovado") {
     updateData.aprovado_em = new Date().toISOString();
   }
@@ -5323,18 +5367,55 @@ export async function transferirCategoriaAquisicao(params: {
       return false;
     });
 
-    const idsOrigem = solsFiltradas.map((s: any) => s.id).filter(Boolean);
-    const itensOrigemInfo = solsFiltradas.map((s: any) => ({
-      id: String(s.id),
-      gerencia_id: String(s.gerencia_id || ""),
-      diretoria_id: String(s.diretoria_id || sourceDiretoriaId || ""),
-      status: String(s.status || ""),
-      qtd_estimada: Number(s.qtd_estimada ?? s.qtdEstimada ?? 0),
-    }));
+    const catById = new Map<string, any>();
+    const catByCode = new Map<number, any>();
+    (itensCatalogo || []).forEach((item: any) => {
+      if (item?.id) catById.set(String(item.id).trim().toLowerCase(), item);
+      const c = Number(item?.codigo);
+      if (!isNaN(c) && c > 0) catByCode.set(c, item);
+    });
+    const catBySig = buildCatalogUniqueSignatureMap(itensCatalogo || []);
+
+    const solsValidasIdentificadas = solsFiltradas.filter((s: any) => {
+      const res = s?.id ? resolvedBySolId.get(String(s.id)) : undefined;
+      return res ? hasValidMaterialIdentification(res) : hasValidMaterialIdentification(s);
+    });
+
+    const idsOrigem = solsValidasIdentificadas.map((s: any) => s.id).filter(Boolean);
+    const resolvedBySolId = new Map<string, ReturnType<typeof resolveSolicitacaoMaterial>>();
+    solsFiltradas.forEach((s: any) => {
+      if (!s?.id) return;
+      resolvedBySolId.set(
+        String(s.id),
+        resolveSolicitacaoMaterial({
+          solicitacao: s,
+          catalogoById: catById,
+          catalogoByCodigo: catByCode,
+          catalogoBySignature: catBySig,
+        })
+      );
+    });
+
+    const itensOrigemInfo = solsValidasIdentificadas.map((s: any) => {
+      const res = s?.id ? resolvedBySolId.get(String(s.id)) : undefined;
+      return {
+        id: String(s.id),
+        gerencia_id: String(s.gerencia_id || ""),
+        diretoria_id: String(s.diretoria_id || sourceDiretoriaId || ""),
+        status: String(s.status || ""),
+        qtd_estimada: Number(s.qtd_estimada ?? s.qtdEstimada ?? 0),
+        item_id: s.item_id || res?.catItem?.id || undefined,
+        codigo: (res && res.codigo > 0) ? res.codigo : (Number(s.codigo) > 0 ? Number(s.codigo) : undefined),
+        descricao: (res && isMeaningfulMaterialText(res.descricao))
+          ? res.descricao
+          : (isMeaningfulMaterialText(s.descricao) ? String(s.descricao).trim() : undefined),
+        categoria: res?.categoria || s.categoria || undefined,
+      };
+    });
     const itensCatCount = (itensCatalogo || []).filter((i: any) => finalCatsLower.has(String(i.categoria || "").trim().toLowerCase())).length;
     const totalItens = idsOrigem.length > 0 ? idsOrigem.length : (itensCatCount > 0 ? itensCatCount : finalCategorias.length);
 
-    const totalValor = solsFiltradas.reduce((acc: number, s: any) => {
+    const totalValor = solsValidasIdentificadas.reduce((acc: number, s: any) => {
       const q = Number(s.qtd_estimada ?? s.qtdEstimada ?? 0) || 0;
       const v = Number(s.valor_unitario ?? s.valorUnitario ?? 0) || 0;
       return acc + (q * v);
@@ -5348,19 +5429,29 @@ export async function transferirCategoriaAquisicao(params: {
       solsFiltradas.forEach((s: any) => {
         if (s?.id) solById.set(String(s.id), s);
       });
-      const bulkItems = idsOrigem.map((id: string) => ({
-        id,
-        gerencia_id: firstGerId,
-        diretoria_id: firstDirId,
-        status: "aprovado",
-        tipo_origem: "TRANSFERIDO",
-        ...(sourceDiretoriaId ? { diretoria_origem_id: sourceDiretoriaId } : {}),
-        ...(firstDirId ? { diretoria_destino_id: firstDirId } : {}),
-        ...(tagOrigem
-          ? { observacao: mergeTransferOriginIntoObservacao(solById.get(String(id))?.observacao, tagOrigem) }
-          : {}),
-        updated_at: now,
-      }));
+      const bulkItems = idsOrigem.map((id: string) => {
+        const sol = solById.get(String(id));
+        const res = resolvedBySolId.get(String(id));
+        const resolvedItemId = sol?.item_id || res?.catItem?.id;
+        return {
+          id,
+          gerencia_id: firstGerId,
+          diretoria_id: firstDirId,
+          status: "aprovado",
+          tipo_origem: "TRANSFERIDO",
+          ...(resolvedItemId ? { item_id: resolvedItemId } : {}),
+          ...(res && res.codigo > 0 ? { codigo: res.codigo } : {}),
+          ...(res && isMeaningfulMaterialText(res.descricao) ? { descricao: res.descricao } : {}),
+          ...(res && isMeaningfulMaterialText(res.categoria) ? { categoria: res.categoria } : {}),
+          ...(res?.unidade ? { unidade: res.unidade } : {}),
+          ...(sourceDiretoriaId ? { diretoria_origem_id: sourceDiretoriaId } : {}),
+          ...(firstDirId ? { diretoria_destino_id: firstDirId } : {}),
+          ...(tagOrigem
+            ? { observacao: mergeTransferOriginIntoObservacao(sol?.observacao, tagOrigem) }
+            : {}),
+          updated_at: now,
+        };
+      });
       ops.push(gs.gsUpdateSolicitacoesBulkData(bulkItems));
     }
 

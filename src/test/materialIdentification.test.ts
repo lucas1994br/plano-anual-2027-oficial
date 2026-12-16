@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCatalogUniqueSignatureMap,
   buildMaterialMetadataFromLogs,
   extractCodigoFromSyntheticItemId,
   resolveSolicitacaoMaterial,
@@ -144,6 +145,95 @@ describe("materialIdentification", () => {
     expect(resolved.codigo).toBe(0);
     expect(resolved.descricao).toBe("");
     expect(resolved.categoria).toBe("MATERIAIS DE CUSTEIO");
+  });
+
+  it("recupera código e descrição por assinatura única (categoria+unidade+valor) sem arriscar ambiguidade", () => {
+    const sigMap = buildCatalogUniqueSignatureMap([
+      {
+        id: "cat-custeio-1",
+        codigo: 91001,
+        descricao: "LUVA DE SEGURANÇA NITRÍLICA",
+        categoria: "MATERIAIS DE CUSTEIO",
+        unidade: "UND",
+        valor_unitario: 12.67,
+      },
+      {
+        id: "cat-custeio-2",
+        codigo: 91002,
+        descricao: "ITEM AMBÍGUO A",
+        categoria: "MATERIAIS DE CUSTEIO",
+        unidade: "UND",
+        valor_unitario: 38.0,
+      },
+      {
+        id: "cat-custeio-3",
+        codigo: 91003,
+        descricao: "ITEM AMBÍGUO B",
+        categoria: "MATERIAIS DE CUSTEIO",
+        unidade: "UND",
+        valor_unitario: 38.0,
+      },
+    ]);
+
+    const uniqueResolved = resolveSolicitacaoMaterial({
+      solicitacao: {
+        id: "sol-sig-unica",
+        codigo: 0,
+        descricao: "Material não especificado",
+        categoria: "MATERIAIS DE CUSTEIO",
+        unidade: "UND",
+        valor_unitario: 12.67,
+      },
+      catalogoBySignature: sigMap,
+    });
+    expect(uniqueResolved.codigo).toBe(91001);
+    expect(uniqueResolved.descricao).toBe("LUVA DE SEGURANÇA NITRÍLICA");
+
+    const ambiguousResolved = resolveSolicitacaoMaterial({
+      solicitacao: {
+        id: "sol-sig-ambigua",
+        codigo: 0,
+        descricao: "Material não especificado",
+        categoria: "MATERIAIS DE CUSTEIO",
+        unidade: "UND",
+        valor_unitario: 38.0,
+      },
+      catalogoBySignature: sigMap,
+    });
+    expect(ambiguousResolved.codigo).toBe(0);
+    expect(ambiguousResolved.descricao).toBe("");
+  });
+
+  it("recupera metadados a partir de itens_origem_info em logs de transferência de categoria", () => {
+    const logs = [
+      {
+        tabela_afetada: "solicitacoes",
+        registro_id: "MATERIAIS DE CUSTEIO",
+        detalhes: JSON.stringify({
+          acao: "transferir_categoria_aquisicao",
+          itens_origem_info: [
+            {
+              id: "sol-cat-1",
+              codigo: 45120,
+              descricao: "VÁLVULA DE RETENÇÃO 50MM",
+              categoria: "MATERIAIS DE CUSTEIO",
+            },
+          ],
+        }),
+      },
+    ];
+    const logMeta = buildMaterialMetadataFromLogs(logs);
+    const resolved = resolveSolicitacaoMaterial({
+      solicitacao: {
+        id: "sol-cat-1",
+        codigo: 0,
+        descricao: "Material não especificado",
+        categoria: "MATERIAIS DE CUSTEIO",
+      },
+      logMetadataById: logMeta,
+    });
+    expect(resolved.codigo).toBe(45120);
+    expect(resolved.descricao).toBe("VÁLVULA DE RETENÇÃO 50MM");
   });
 });
 

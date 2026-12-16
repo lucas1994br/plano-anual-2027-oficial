@@ -210,8 +210,11 @@ function doGet(e) {
       });
 
       const gerMap = {};
+      const gerToDirMap = {};
       gerenciasData.forEach(g => {
         if (g.id && g.sigla) gerMap[String(g.id).toLowerCase()] = String(g.sigla);
+        if (g.id && g.diretoria_id) gerToDirMap[String(g.id).toLowerCase()] = String(g.diretoria_id).toLowerCase();
+        if (g.sigla && g.diretoria_id) gerToDirMap[String(g.sigla).toLowerCase()] = String(g.diretoria_id).toLowerCase();
       });
       const dirMap = {};
       diretoriasData.forEach(d => {
@@ -219,25 +222,38 @@ function doGet(e) {
         if (d.sigla) dirMap[String(d.sigla).toLowerCase()] = String(d.sigla);
       });
       data.forEach(s => {
+        if (s.status) s.status = String(s.status).trim().toLowerCase();
         const itemKey = s.item !== undefined && s.item !== null ? String(s.item).trim() : "";
         const parsedItemKey = parseInt(s.item, 10);
         const cat = (s.servico_catalogo_id && servCatMap.get(String(s.servico_catalogo_id).toLowerCase()))
           || (itemKey ? servCatMap.get(itemKey) : null)
           || (!isNaN(parsedItemKey) ? servCatMap.get(String(parsedItemKey)) : null);
         if (cat) {
-          if (cat.objeto) s.objeto = cat.objeto;
-          if (cat.tipo_contratacao) s.tipo_contratacao = cat.tipo_contratacao;
-          if (cat.estimativa_valor !== undefined && Number(cat.estimativa_valor) > 0) s.estimativa_valor = parseSafeNumberGAS(cat.estimativa_valor);
-          if (cat.contrato !== undefined) s.contrato = cat.contrato;
-          if (cat.contratada !== undefined) s.contratada = cat.contratada;
-          if (cat.grau_prioridade) s.grau_prioridade = cat.grau_prioridade;
-          if (cat.vinculacao) s.vinculacao = cat.vinculacao;
-          if (cat.dependencia_descricao !== undefined) s.dependencia_descricao = cat.dependencia_descricao;
+          if (!s.objeto && cat.objeto) s.objeto = cat.objeto;
+          if (!s.tipo_contratacao && cat.tipo_contratacao) s.tipo_contratacao = cat.tipo_contratacao;
+          const sEst = s.estimativa_valor !== undefined && s.estimativa_valor !== "" ? parseSafeNumberGAS(s.estimativa_valor) : 0;
+          if (sEst === 0 && cat.estimativa_valor !== undefined && Number(cat.estimativa_valor) > 0) {
+            s.estimativa_valor = parseSafeNumberGAS(cat.estimativa_valor);
+          }
+          if ((s.contrato === undefined || s.contrato === "") && cat.contrato !== undefined) s.contrato = cat.contrato;
+          if ((s.contratada === undefined || s.contratada === "") && cat.contratada !== undefined) s.contratada = cat.contratada;
+          if (!s.grau_prioridade && cat.grau_prioridade) s.grau_prioridade = cat.grau_prioridade;
+          if (!s.vinculacao && cat.vinculacao) s.vinculacao = cat.vinculacao;
+          if ((s.dependencia_descricao === undefined || s.dependencia_descricao === "") && cat.dependencia_descricao !== undefined) {
+            s.dependencia_descricao = cat.dependencia_descricao;
+          }
         }
         if (s.gerencia_id && gerMap[String(s.gerencia_id).toLowerCase()]) {
           s.gerencia = gerMap[String(s.gerencia_id).toLowerCase()];
         }
-        const dirSigla = (s.diretoria_id && dirMap[String(s.diretoria_id).toLowerCase()]) || "";
+        const resolvedDirId = (s.diretoria_id && String(s.diretoria_id).trim().toLowerCase()) ||
+          (s.gerencia_id && gerToDirMap[String(s.gerencia_id).trim().toLowerCase()]) ||
+          (s.unidade_demandante && gerToDirMap[String(s.unidade_demandante).trim().toLowerCase()]) ||
+          "";
+        if (!s.diretoria_id && resolvedDirId) {
+          s.diretoria_id = resolvedDirId;
+        }
+        const dirSigla = (resolvedDirId && dirMap[resolvedDirId]) || "";
         if (dirSigla) {
           s.diretoria_sigla = dirSigla;
           s.diretorias = { sigla: dirSigla };
@@ -255,9 +271,26 @@ function doGet(e) {
         );
         const targetDir = matchedD ? String(matchedD.id).toLowerCase() : rawDir;
         const targetSigla = matchedD ? String(matchedD.sigla).toLowerCase() : rawDir;
+        const gerIdsDaDir = new Set(
+          gerenciasData
+            .filter(g => String(g.diretoria_id || "").trim().toLowerCase() === targetDir)
+            .map(g => String(g.id || "").trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const gerSiglasDaDir = new Set(
+          gerenciasData
+            .filter(g => String(g.diretoria_id || "").trim().toLowerCase() === targetDir)
+            .map(g => String(g.sigla || "").trim().toLowerCase())
+            .filter(Boolean)
+        );
         data = data.filter(s => {
           const sDir = String(s.diretoria_id || "").trim().toLowerCase();
-          return sDir === targetDir || sDir === targetSigla;
+          if (sDir) {
+            return sDir === targetDir || sDir === targetSigla;
+          }
+          const sGer = String(s.gerencia_id || "").trim().toLowerCase();
+          const sUnid = String(s.unidade_demandante || "").trim().toLowerCase();
+          return gerIdsDaDir.has(sGer) || gerSiglasDaDir.has(sUnid);
         });
       }
       if (params.periodo_id) {
@@ -449,7 +482,11 @@ function doPost(e) {
 
     // ============ SOLICITAÇÕES ============
     if (action === "createSolicitacao") {
-      const item = body.solicitacao || {};
+      const item = hydrateSolicitacaoPayloadWithCatalog(body.solicitacao || {});
+      const codeCheck = item.codigo ? parseInt(item.codigo, 10) || 0 : 0;
+      if (!(codeCheck > 0) && isPlaceholderMaterialDescGAS(item.descricao)) {
+        return jsonResponse({ success: false, error: "Material sem código e descrição identificados" });
+      }
       item.id = ensureCanonicalUuid(item.id);
       if (!item.created_at) item.created_at = new Date().toISOString();
       item.updated_at = new Date().toISOString();
@@ -459,7 +496,7 @@ function doPost(e) {
 
     if (action === "updateSolicitacao") {
       const id = body.id;
-      const updates = body.updates || {};
+      const updates = hydrateSolicitacaoPayloadWithCatalog(body.updates || {});
       updates.updated_at = new Date().toISOString();
       const updated = updateRow(SHEETS.SOLICITACOES, id, updates);
       return jsonResponse({ success: true, data: updated });
@@ -502,8 +539,39 @@ function doPost(e) {
     }
 
     if (action === "updateSolicitacoesBulkData") {
-      const count = updateRowsBulk(SHEETS.SOLICITACOES, body.items || []);
+      const hydratedItems = (body.items || []).map(it => hydrateSolicitacaoPayloadWithCatalog(it));
+      const count = updateRowsBulk(SHEETS.SOLICITACOES, hydratedItems);
       return jsonResponse({ success: true, updatedCount: count });
+    }
+
+    if (action === "repararIdentificacaoSolicitacoes") {
+      const repairedCount = repararIdentificacaoSolicitacoesSheet();
+      return jsonResponse({ success: true, repairedCount });
+    }
+
+    if (action === "limparSolicitacoesNaoIdentificadas") {
+      const deletedCount = limparSolicitacoesNaoIdentificadasSheet();
+      return jsonResponse({ success: true, deletedCount });
+    }
+
+    if (action === "removerServicosDuplicados") {
+      const deletedCount = removerServicosDuplicadosSheet();
+      return jsonResponse({ success: true, deletedCount });
+    }
+
+    if (action === "removerDuplicadosTodaPlanilha") {
+      const result = removerDuplicadosTodaPlanilha();
+      return jsonResponse({ success: true, ...result });
+    }
+
+    if (action === "organizarFormatosTodaPlanilha") {
+      const result = organizarFormatosTodaPlanilha();
+      return jsonResponse({ success: true, ...result });
+    }
+
+    if (action === "repararServicosAprovados") {
+      const result = repararServicosAprovadosSheet();
+      return jsonResponse({ success: true, ...result });
     }
 
     if (action === "transferirSolicitacoesParaGerenciaBulk") {
@@ -1341,6 +1409,21 @@ function getSolicitacoesCountByDiretoria() {
   return counts;
 }
 
+function normalizeUnitForSignatureGAS(un) {
+  const u = String(un || "").trim().toLowerCase();
+  if (!u || u === "un" || u === "und" || u === "unid" || u === "unidade") return "un";
+  return u;
+}
+
+function addUniqueSigGAS(map, key, obj) {
+  if (!key) return;
+  if (map.has(key)) {
+    map.set(key, null);
+  } else {
+    map.set(key, obj);
+  }
+}
+
 /**
  * Hidrata as solicitações com código e descrição do catálogo de materiais
  * Garante que s.codigo nunca seja 0 e s.descricao nunca seja 'Material não especificado' quando existir no catálogo
@@ -1367,6 +1450,7 @@ function hydrateSolicitacoesWithCatalog(solicitacoes) {
   const valIdx = catHeaders.indexOf("valor_unitario");
 
   const catalogMap = new Map();
+  const uniqueSigMap = new Map();
   for (let i = 1; i < catValues.length; i++) {
     const row = catValues[i];
     const rowId = idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
@@ -1380,7 +1464,17 @@ function hydrateSolicitacoesWithCatalog(solicitacoes) {
       valor_unitario: valIdx !== -1 ? parseSafeNumberGAS(row[valIdx]) : 0
     };
     if (rowId) catalogMap.set(rowId, catObj);
-    if (rowCode > 0) catalogMap.set(String(rowCode), catObj);
+    if (rowCode > 0) {
+      catalogMap.set(String(rowCode), catObj);
+      catalogMap.set("item-" + rowCode, catObj);
+      if (catObj.descricao && catObj.valor_unitario > 0) {
+        const catLow = String(catObj.categoria || "").trim().toLowerCase();
+        const unLow = normalizeUnitForSignatureGAS(catObj.unidade);
+        const valFixed = Number(catObj.valor_unitario).toFixed(2);
+        addUniqueSigGAS(uniqueSigMap, `${catLow}|${unLow}|${valFixed}`, catObj);
+        addUniqueSigGAS(uniqueSigMap, `${catLow}|${valFixed}`, catObj);
+      }
+    }
   }
 
   // Mapeamento de gerências para preencher a sigla correta
@@ -1418,17 +1512,33 @@ function hydrateSolicitacoesWithCatalog(solicitacoes) {
     }
   }
 
-  return solicitacoes.map(s => {
+  return solicitacoes
+    .map(s => {
     const rawCode = s.codigo ? parseInt(s.codigo, 10) || 0 : 0;
     const rawDesc = s.descricao ? String(s.descricao).trim() : "";
     const isDescDefault = !rawDesc || rawDesc.toLowerCase() === "material não especificado" || rawDesc.toLowerCase() === "diversos";
+    const itemIdStr = s.item_id ? String(s.item_id).trim().toLowerCase() : "";
+    const synthMatch = itemIdStr.match(/^item-(\d+)$/);
+    const synthCode = synthMatch ? (parseInt(synthMatch[1], 10) || 0) : 0;
 
     let cat = null;
-    if (s.item_id) {
-      cat = catalogMap.get(String(s.item_id).trim().toLowerCase());
+    if (itemIdStr) {
+      cat = catalogMap.get(itemIdStr);
     }
     if (!cat && rawCode > 0) {
       cat = catalogMap.get(String(rawCode));
+    }
+    if (!cat && synthCode > 0) {
+      cat = catalogMap.get(String(synthCode));
+    }
+    if (!cat && rawCode === 0 && isDescDefault) {
+      const sVal = s.valor_unitario !== undefined && s.valor_unitario !== "" ? parseSafeNumberGAS(s.valor_unitario) : 0;
+      if (sVal > 0) {
+        const catLow = String(s.categoria || "MATERIAIS DE CUSTEIO").trim().toLowerCase();
+        const unLow = normalizeUnitForSignatureGAS(s.unidade || "UND");
+        const valFixed = Number(sVal).toFixed(2);
+        cat = uniqueSigMap.get(`${catLow}|${unLow}|${valFixed}`) || uniqueSigMap.get(`${catLow}|${valFixed}`) || null;
+      }
     }
 
     const finalCode = (cat && cat.codigo > 0) ? cat.codigo : rawCode;
@@ -1460,7 +1570,903 @@ function hydrateSolicitacoesWithCatalog(solicitacoes) {
         valor_unitario: finalVal
       }
     };
+  })
+  .filter(s => (parseInt(s.codigo, 10) > 0) || !isPlaceholderMaterialDescGAS(s.descricao));
+}
+
+function buildCatalogLookupForGAS() {
+  const catalogSheet = getSs().getSheetByName(SHEETS.ITENS_CATALOGO);
+  const byId = new Map();
+  const byCode = new Map();
+  const byDesc = new Map();
+  const byUniqueSig = new Map();
+  if (!catalogSheet || catalogSheet.getLastRow() <= 1) {
+    return { byId, byCode, byDesc, byUniqueSig };
+  }
+  const catValues = catalogSheet.getRange(1, 1, catalogSheet.getLastRow(), catalogSheet.getLastColumn()).getValues();
+  const catHeaders = catValues[0].map(h => String(h).trim().toLowerCase());
+  const idIdx = catHeaders.indexOf("id");
+  const codeIdx = catHeaders.indexOf("codigo");
+  const descIdx = catHeaders.indexOf("descricao");
+  const catIdx = catHeaders.indexOf("categoria");
+  const unIdx = catHeaders.indexOf("unidade");
+  const valIdx = catHeaders.indexOf("valor_unitario");
+
+  for (let i = 1; i < catValues.length; i++) {
+    const row = catValues[i];
+    const rowId = idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
+    const rowCode = codeIdx !== -1 ? parseInt(row[codeIdx], 10) || 0 : 0;
+    const obj = {
+      id: idIdx !== -1 ? String(row[idIdx] || "").trim() : "",
+      codigo: rowCode,
+      descricao: descIdx !== -1 ? String(row[descIdx] || "").trim() : "",
+      categoria: catIdx !== -1 ? String(row[catIdx] || "").trim() : "MATERIAIS DE CUSTEIO",
+      unidade: unIdx !== -1 ? String(row[unIdx] || "").trim() : "UND",
+      valor_unitario: valIdx !== -1 ? parseSafeNumberGAS(row[valIdx]) : 0
+    };
+    if (rowId) byId.set(rowId, obj);
+    if (rowCode > 0) {
+      byCode.set(String(rowCode), obj);
+      byId.set("item-" + rowCode, obj);
+      if (obj.descricao) {
+        addUniqueSigGAS(byDesc, obj.descricao.toLowerCase(), obj);
+      }
+      if (obj.descricao && obj.valor_unitario > 0) {
+        const catLow = String(obj.categoria || "").trim().toLowerCase();
+        const unLow = normalizeUnitForSignatureGAS(obj.unidade);
+        const valFixed = Number(obj.valor_unitario).toFixed(2);
+        addUniqueSigGAS(byUniqueSig, `${catLow}|${unLow}|${valFixed}`, obj);
+        addUniqueSigGAS(byUniqueSig, `${catLow}|${valFixed}`, obj);
+      }
+    }
+  }
+  return { byId, byCode, byDesc, byUniqueSig };
+}
+
+function hydrateSolicitacaoPayloadWithCatalog(item) {
+  if (!item || typeof item !== "object") return item;
+  const rawCode = item.codigo ? parseInt(item.codigo, 10) || 0 : 0;
+  const rawDesc = item.descricao ? String(item.descricao).trim() : "";
+  const isDescDefault = !rawDesc || rawDesc.toLowerCase() === "material não especificado" || rawDesc.toLowerCase() === "diversos";
+
+  if (rawCode > 0 && !isDescDefault) return item;
+
+  const { byId, byCode, byUniqueSig } = buildCatalogLookupForGAS();
+  const itemIdStr = item.item_id ? String(item.item_id).trim().toLowerCase() : "";
+  const synthMatch = itemIdStr.match(/^item-(\d+)$/);
+  const synthCode = synthMatch ? (parseInt(synthMatch[1], 10) || 0) : 0;
+
+  let cat = null;
+  if (itemIdStr) cat = byId.get(itemIdStr) || null;
+  if (!cat && rawCode > 0) cat = byCode.get(String(rawCode)) || null;
+  if (!cat && synthCode > 0) cat = byCode.get(String(synthCode)) || null;
+  if (!cat && rawCode === 0 && isDescDefault && item.valor_unitario !== undefined) {
+    const val = parseSafeNumberGAS(item.valor_unitario);
+    if (val > 0) {
+      const catLow = String(item.categoria || "MATERIAIS DE CUSTEIO").trim().toLowerCase();
+      const unLow = normalizeUnitForSignatureGAS(item.unidade || "UND");
+      const valFixed = Number(val).toFixed(2);
+      cat = byUniqueSig.get(`${catLow}|${unLow}|${valFixed}`) || byUniqueSig.get(`${catLow}|${valFixed}`) || null;
+    }
+  }
+
+  if (!cat) return item;
+
+  const out = Object.assign({}, item);
+  if ((!out.item_id || out.item_id === "") && cat.id) out.item_id = cat.id;
+  if (!(parseInt(out.codigo, 10) > 0) && cat.codigo > 0) out.codigo = cat.codigo;
+  if (isDescDefault && cat.descricao) out.descricao = cat.descricao;
+  if ((!out.categoria || String(out.categoria).toLowerCase() === "diversos") && cat.categoria) out.categoria = cat.categoria;
+  if (!out.unidade && cat.unidade) out.unidade = cat.unidade;
+  return out;
+}
+
+function isPlaceholderMaterialDescGAS(desc) {
+  const low = String(desc || "").trim().toLowerCase();
+  return (
+    !low ||
+    low === "material não especificado" ||
+    low === "material nao especificado" ||
+    low === "não identificado" ||
+    low === "nao identificado" ||
+    low === "diversos"
+  );
+}
+
+function buildLogMetadataMapForGAS() {
+  const logSheet = getSs().getSheetByName(SHEETS.LOG_ATIVIDADES);
+  const map = new Map();
+  if (!logSheet || logSheet.getLastRow() <= 1) return map;
+
+  const values = logSheet.getRange(1, 1, logSheet.getLastRow(), logSheet.getLastColumn()).getValues();
+  const headers = values[0].map(h => String(h).trim().toLowerCase());
+  const tabIdx = headers.indexOf("tabela_afetada");
+  const regIdx = headers.indexOf("registro_id");
+  const detIdx = headers.indexOf("detalhes");
+  if (detIdx === -1) return map;
+
+  for (let i = 1; i < values.length; i++) {
+    if (tabIdx !== -1 && String(values[i][tabIdx] || "").trim().toLowerCase() !== "solicitacoes") continue;
+    let det = null;
+    try {
+      const rawDet = values[i][detIdx];
+      det = typeof rawDet === "string" ? JSON.parse(rawDet) : rawDet;
+    } catch (_e) {
+      det = null;
+    }
+    if (!det || typeof det !== "object") continue;
+
+    if (Array.isArray(det.itens_origem_info)) {
+      det.itens_origem_info.forEach(info => {
+        if (!info || !info.id) return;
+        const k = String(info.id).trim().toLowerCase();
+        const prev = map.get(k) || {};
+        map.set(k, {
+          item_id: prev.item_id || info.item_id || "",
+          codigo: prev.codigo || parseInt(info.codigo || info.item_codigo, 10) || 0,
+          descricao: prev.descricao || (!isPlaceholderMaterialDescGAS(info.descricao) ? String(info.descricao).trim() : "")
+        });
+      });
+    }
+
+    const regId = regIdx !== -1 ? String(values[i][regIdx] || "").trim().toLowerCase() : "";
+    if (!regId || regId.startsWith("bulk")) continue;
+    const codigo = parseInt(det.item_codigo || det.codigo, 10) || 0;
+    const itemId = det.item_id ? String(det.item_id).trim() : "";
+    const desc = !isPlaceholderMaterialDescGAS(det.descricao) ? String(det.descricao).trim() : "";
+    if (codigo > 0 || itemId || desc) {
+      const prev = map.get(regId) || {};
+      map.set(regId, {
+        item_id: prev.item_id || itemId,
+        codigo: prev.codigo || codigo,
+        descricao: prev.descricao || desc
+      });
+    }
+  }
+  return map;
+}
+
+function repararIdentificacaoSolicitacoesSheet() {
+  const sheet = getSs().getSheetByName(SHEETS.SOLICITACOES);
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+
+  const { byId, byCode, byDesc, byUniqueSig } = buildCatalogLookupForGAS();
+  const logMetaMap = buildLogMetadataMapForGAS();
+  const range = sheet.getDataRange();
+  const data = range.getValues();
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+
+  const idIdx = headers.indexOf("id");
+  const itemIdIdx = headers.indexOf("item_id");
+  const codIdx = headers.indexOf("codigo");
+  const descIdx = headers.indexOf("descricao");
+  const catIdx = headers.indexOf("categoria");
+  const unIdx = headers.indexOf("unidade");
+  const valIdx = headers.indexOf("valor_unitario");
+  if (codIdx === -1 && descIdx === -1) return 0;
+
+  let repairedCount = 0;
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const rowId = idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
+    const rawCode = codIdx !== -1 ? (parseInt(row[codIdx], 10) || 0) : 0;
+    const rawDesc = descIdx !== -1 ? String(row[descIdx] || "").trim() : "";
+    const isDescDefault = isPlaceholderMaterialDescGAS(rawDesc);
+    if (rawCode > 0 && !isDescDefault) continue;
+
+    const logMeta = rowId ? logMetaMap.get(rowId) : null;
+    const itemIdStr = (itemIdIdx !== -1 ? String(row[itemIdIdx] || "").trim().toLowerCase() : "") ||
+      (logMeta && logMeta.item_id ? String(logMeta.item_id).trim().toLowerCase() : "");
+    const effectiveCode = rawCode > 0 ? rawCode : (logMeta && logMeta.codigo ? logMeta.codigo : 0);
+    const synthMatch = itemIdStr.match(/^item-(\d+)$/);
+    const synthCode = synthMatch ? (parseInt(synthMatch[1], 10) || 0) : 0;
+
+    let cat =
+      (itemIdStr && byId.get(itemIdStr)) ||
+      (effectiveCode > 0 && byCode.get(String(effectiveCode))) ||
+      (synthCode > 0 && byCode.get(String(synthCode))) ||
+      (!isDescDefault && byDesc.get(rawDesc.toLowerCase())) ||
+      (logMeta && logMeta.descricao && byDesc.get(logMeta.descricao.toLowerCase())) ||
+      null;
+
+    if (!cat && valIdx !== -1) {
+      const val = parseSafeNumberGAS(row[valIdx]);
+      if (val > 0) {
+        const catLow = String((catIdx !== -1 ? row[catIdx] : "") || "MATERIAIS DE CUSTEIO").trim().toLowerCase();
+        const unLow = normalizeUnitForSignatureGAS((unIdx !== -1 ? row[unIdx] : "") || "UND");
+        const valFixed = Number(val).toFixed(2);
+        cat = byUniqueSig.get(`${catLow}|${unLow}|${valFixed}`) || byUniqueSig.get(`${catLow}|${valFixed}`) || null;
+      }
+    }
+
+    const finalCode = (cat && cat.codigo > 0) ? cat.codigo : effectiveCode;
+    const finalDesc = (cat && cat.descricao) ? cat.descricao : ((logMeta && logMeta.descricao) || "");
+    const finalItemId = (cat && cat.id) ? cat.id : (logMeta && logMeta.item_id ? logMeta.item_id : "");
+
+    let rowChanged = false;
+    if (itemIdIdx !== -1 && !row[itemIdIdx] && finalItemId) {
+      sheet.getRange(i + 1, itemIdIdx + 1).setValue(finalItemId);
+      rowChanged = true;
+    }
+    if (codIdx !== -1 && rawCode <= 0 && finalCode > 0) {
+      sheet.getRange(i + 1, codIdx + 1).setValue(finalCode);
+      rowChanged = true;
+    }
+    if (descIdx !== -1 && isDescDefault && finalDesc) {
+      sheet.getRange(i + 1, descIdx + 1).setValue(finalDesc);
+      rowChanged = true;
+    }
+    if (catIdx !== -1 && cat && cat.categoria && (!row[catIdx] || String(row[catIdx]).toLowerCase() === "diversos")) {
+      sheet.getRange(i + 1, catIdx + 1).setValue(cat.categoria);
+      rowChanged = true;
+    }
+    if (unIdx !== -1 && cat && cat.unidade && !row[unIdx]) {
+      sheet.getRange(i + 1, unIdx + 1).setValue(cat.unidade);
+      rowChanged = true;
+    }
+    if (rowChanged) repairedCount++;
+  }
+
+  Logger.log("repararIdentificacaoSolicitacoesSheet concluído. Linhas reparadas: " + repairedCount);
+  return repairedCount;
+}
+
+function limparSolicitacoesNaoIdentificadasSheet() {
+  const sheet = getSs().getSheetByName(SHEETS.SOLICITACOES);
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+
+  const { byId, byCode, byDesc, byUniqueSig } = buildCatalogLookupForGAS();
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+  const itemIdIdx = headers.indexOf("item_id");
+  const codIdx = headers.indexOf("codigo");
+  const descIdx = headers.indexOf("descricao");
+  const catIdx = headers.indexOf("categoria");
+  const unIdx = headers.indexOf("unidade");
+  const valIdx = headers.indexOf("valor_unitario");
+  if (codIdx === -1 && descIdx === -1) return 0;
+
+  let deletedCount = 0;
+  for (let i = data.length - 1; i >= 1; i--) {
+    const row = data[i];
+    const rawCode = codIdx !== -1 ? (parseInt(row[codIdx], 10) || 0) : 0;
+    const rawDesc = descIdx !== -1 ? String(row[descIdx] || "").trim() : "";
+    const isDescDefault = isPlaceholderMaterialDescGAS(rawDesc);
+    if (rawCode > 0 || !isDescDefault) continue;
+
+    const itemIdStr = itemIdIdx !== -1 ? String(row[itemIdIdx] || "").trim().toLowerCase() : "";
+    const synthMatch = itemIdStr.match(/^item-(\d+)$/);
+    const synthCode = synthMatch ? (parseInt(synthMatch[1], 10) || 0) : 0;
+    let cat = (itemIdStr && byId.get(itemIdStr)) || (synthCode > 0 && byCode.get(String(synthCode))) || null;
+    if (!cat && valIdx !== -1) {
+      const val = parseSafeNumberGAS(row[valIdx]);
+      if (val > 0) {
+        const catLow = String((catIdx !== -1 ? row[catIdx] : "") || "MATERIAIS DE CUSTEIO").trim().toLowerCase();
+        const unLow = normalizeUnitForSignatureGAS((unIdx !== -1 ? row[unIdx] : "") || "UND");
+        const valFixed = Number(val).toFixed(2);
+        cat = byUniqueSig.get(`${catLow}|${unLow}|${valFixed}`) || byUniqueSig.get(`${catLow}|${valFixed}`) || null;
+      }
+    }
+    if (!cat && !byDesc.get(rawDesc.toLowerCase())) {
+      sheet.deleteRow(i + 1);
+      deletedCount++;
+    }
+  }
+
+  Logger.log("limparSolicitacoesNaoIdentificadasSheet concluído. Linhas removidas: " + deletedCount);
+  return deletedCount;
+}
+
+function deduplicateSheetRowsFast(sheet, getKeyFn, getScoreFn) {
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return 0;
+  const headers = data[0].map(h => String(h).trim().toLowerCase());
+
+  const bestByKey = new Map();
+  const passthrough = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const key = getKeyFn(row, headers);
+    if (!key) {
+      passthrough.push({ index: i, row });
+      continue;
+    }
+    const score = getScoreFn(row, headers);
+    const existing = bestByKey.get(key);
+    if (!existing || score > existing.score) {
+      bestByKey.set(key, { index: i, row, score });
+    }
+  }
+
+  const keptEntries = [...Array.from(bestByKey.values()), ...passthrough].sort((a, b) => a.index - b.index);
+  const removedCount = (data.length - 1) - keptEntries.length;
+  if (removedCount <= 0) return 0;
+
+  const finalRows = [data[0], ...keptEntries.map(e => e.row)];
+  sheet.clearContents();
+  sheet.getRange(1, 1, finalRows.length, data[0].length).setValues(finalRows);
+  return removedCount;
+}
+
+function removerServicosDuplicadosSheet() {
+  const getServicoScore = (row, headers) => {
+    const statusIdx = headers.indexOf("status");
+    const valIdx = headers.indexOf("estimativa_valor");
+    const dotIdx = headers.indexOf("dotacao_orcamentaria");
+    const updIdx = headers.indexOf("updated_at");
+
+    let score = 0;
+    const st = statusIdx !== -1 ? String(row[statusIdx] || "").trim().toLowerCase() : "";
+    if (st === "aprovado" || st === "em_compra" || st === "concluido") score += 100;
+    else if (st === "enviado" || st === "em_analise") score += 50;
+    else if (st === "rejeitado") score += 20;
+    const val = (valIdx !== -1 ? parseSafeNumberGAS(row[valIdx]) : 0) || (dotIdx !== -1 ? parseSafeNumberGAS(row[dotIdx]) : 0);
+    if (val > 0) score += 10;
+    const upd = updIdx !== -1 && row[updIdx] ? (new Date(row[updIdx]).getTime() || 0) : 0;
+    return score * 1e13 + upd;
+  };
+
+  let totalRemoved = 0;
+
+  const servSheet = getSs().getSheetByName(SHEETS.SERVICOS);
+  if (servSheet && servSheet.getLastRow() > 1) {
+    // Passo 1: deduplicar por ID
+    totalRemoved += deduplicateSheetRowsFast(
+      servSheet,
+      (row, headers) => {
+        const idIdx = headers.indexOf("id");
+        return idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
+      },
+      getServicoScore
+    );
+
+    // Passo 2: deduplicar apenas quando for realmente o mesmo serviço na mesma gerência/diretoria/período e mesmo objeto
+    totalRemoved += deduplicateSheetRowsFast(
+      servSheet,
+      (row, headers) => {
+        const itemIdx = headers.indexOf("item");
+        const dirIdx = headers.indexOf("diretoria_id");
+        const gerIdx = headers.indexOf("gerencia_id");
+        const unidIdx = headers.indexOf("unidade_demandante");
+        const perIdx = headers.indexOf("periodo_id");
+        const objIdx = headers.indexOf("objeto");
+        const contIdx = headers.indexOf("contrato");
+
+        const itemRaw = itemIdx !== -1 ? String(row[itemIdx] || "").trim() : "";
+        const itemNorm = /^\d+$/.test(itemRaw) ? String(parseInt(itemRaw, 10)) : itemRaw;
+        const dirKey = dirIdx !== -1 ? String(row[dirIdx] || "").trim().toLowerCase() : "";
+        const gerKey =
+          (gerIdx !== -1 ? String(row[gerIdx] || "").trim().toLowerCase() : "") ||
+          (unidIdx !== -1 ? String(row[unidIdx] || "").trim().toLowerCase() : "");
+        const perKey = perIdx !== -1 ? String(row[perIdx] || "").trim().toLowerCase() : "";
+        const objKey = objIdx !== -1 ? String(row[objIdx] || "").trim().toLowerCase().slice(0, 120) : "";
+        const contKey = contIdx !== -1 ? String(row[contIdx] || "").trim().toLowerCase() : "";
+
+        if (itemNorm) return `item|${itemNorm}|${dirKey}|${gerKey}|${perKey}|${objKey}`;
+        if (objKey) return `obj|${objKey}|${contKey}|${dirKey}|${gerKey}|${perKey}`;
+        return "";
+      },
+      getServicoScore
+    );
+  }
+
+  const catServSheet = getSs().getSheetByName(SHEETS.SERVICOS_CATALOGO);
+  if (catServSheet && catServSheet.getLastRow() > 1) {
+    totalRemoved += deduplicateSheetRowsFast(
+      catServSheet,
+      (row, headers) => {
+        const itemIdx = headers.indexOf("item");
+        const itemRaw = itemIdx !== -1 ? String(row[itemIdx] || "").trim() : "";
+        const itemNorm = /^\d+$/.test(itemRaw) ? String(parseInt(itemRaw, 10)) : itemRaw;
+        if (itemNorm) return `cat-item|${itemNorm}`;
+        const idIdx = headers.indexOf("id");
+        return idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
+      },
+      getServicoScore
+    );
+  }
+
+  Logger.log("removerServicosDuplicadosSheet concluído. Total de linhas duplicadas removidas: " + totalRemoved);
+  return totalRemoved;
+}
+
+/**
+ * Remove linhas duplicadas em TODAS as abas da planilha oficial,
+ * preservando sempre o registro mais completo/prioritário de cada aba.
+ */
+function removerDuplicadosTodaPlanilha() {
+  const ss = getSs();
+  const sheets = ss.getSheets();
+  const porAba = {};
+  let totalRemoved = 0;
+
+  const getGenericScore = (row, headers) => {
+    const statusIdx = headers.indexOf("status");
+    const updIdx = headers.indexOf("updated_at");
+    const valIdx = headers.indexOf("estimativa_valor") !== -1
+      ? headers.indexOf("estimativa_valor")
+      : headers.indexOf("valor_unitario");
+    const qtdIdx = headers.indexOf("qtd_estimada");
+
+    let score = 0;
+    const st = statusIdx !== -1 ? String(row[statusIdx] || "").trim().toLowerCase() : "";
+    if (st === "aprovado" || st === "em_compra" || st === "concluido") score += 100;
+    else if (st === "enviado" || st === "em_analise") score += 50;
+    else if (st === "rejeitado") score += 20;
+
+    const val = valIdx !== -1 ? parseSafeNumberGAS(row[valIdx]) : 0;
+    if (val > 0) score += 10;
+    const qtd = qtdIdx !== -1 ? parseSafeNumberGAS(row[qtdIdx]) : 0;
+    if (qtd > 0) score += 10;
+
+    let filled = 0;
+    for (let c = 0; c < row.length; c++) {
+      if (row[c] !== "" && row[c] !== null && row[c] !== undefined) filled++;
+    }
+    score += Math.min(filled, 9);
+
+    const upd = updIdx !== -1 && row[updIdx] ? (new Date(row[updIdx]).getTime() || 0) : 0;
+    return score * 1e13 + upd;
+  };
+
+  const getCompositeKeyForSheet = (nameLower, row, headers) => {
+    const col = (colName) => {
+      const idx = headers.indexOf(colName);
+      return idx !== -1 ? String(row[idx] || "").trim() : "";
+    };
+    const normNum = (v) => (/^\d+$/.test(v) ? String(parseInt(v, 10)) : v.toLowerCase());
+
+    if (nameLower === SHEETS.DIRETORIAS) {
+      const s = col("sigla").toLowerCase();
+      return s ? `dir|${s}` : "";
+    }
+    if (nameLower === SHEETS.GERENCIAS) {
+      const s = col("sigla").toLowerCase();
+      const d = col("diretoria_id").toLowerCase();
+      return s ? `ger|${s}|${d}` : "";
+    }
+    if (nameLower === SHEETS.PERIODOS) {
+      const ano = col("ano");
+      const nome = col("nome").toLowerCase();
+      return (ano || nome) ? `per|${ano}|${nome}` : "";
+    }
+    if (nameLower === SHEETS.CODIGOS_ACESSO) {
+      const cod = col("codigo").toLowerCase();
+      return cod ? `codacesso|${cod}` : "";
+    }
+    if (nameLower === SHEETS.ITENS_CATALOGO) {
+      const cod = normNum(col("codigo"));
+      return cod && cod !== "0" ? `catmat|${cod}` : "";
+    }
+    if (nameLower === SHEETS.SERVICOS_CATALOGO) {
+      const it = normNum(col("item"));
+      return it ? `catserv|${it}` : "";
+    }
+    if (nameLower === SHEETS.SERVICOS) {
+      const it = normNum(col("item"));
+      const dir = col("diretoria_id").toLowerCase();
+      const ger = col("gerencia_id").toLowerCase() || col("unidade_demandante").toLowerCase();
+      const per = col("periodo_id").toLowerCase();
+      const obj = col("objeto").toLowerCase().slice(0, 120);
+      const cont = col("contrato").toLowerCase();
+      if (it) return `serv|${it}|${dir}|${ger}|${per}|${obj}`;
+      return obj ? `servobj|${obj}|${cont}|${dir}|${ger}|${per}` : "";
+    }
+    if (nameLower === SHEETS.SOLICITACOES) {
+      const itemRef = col("item_id").toLowerCase() || normNum(col("codigo"));
+      const ger = col("gerencia_id").toLowerCase();
+      const per = col("periodo_id").toLowerCase();
+      return (itemRef && itemRef !== "0" && ger) ? `sol|${itemRef}|${ger}|${per}` : "";
+    }
+    if (nameLower === SHEETS.ADMIN_CONFIG) {
+      const ch = col("chave").toLowerCase();
+      return ch ? `cfg|${ch}` : "";
+    }
+    if (nameLower === SHEETS.RESTRICOES) {
+      const key = [
+        col("periodo_id").toLowerCase(),
+        col("diretoria_id").toLowerCase(),
+        col("gerencia_id").toLowerCase(),
+        col("modulo").toLowerCase(),
+        col("atividade").toLowerCase()
+      ].join("|");
+      return key !== "||||" ? `rest|${key}` : "";
+    }
+    if (nameLower === SHEETS.FUNCIONARIOS) {
+      const email = col("email").toLowerCase();
+      const nome = col("nome").toLowerCase();
+      return (email || nome) ? `func|${email || nome}` : "";
+    }
+
+    // Demais abas: deduplica linhas exatamente iguais (ignorando coluna id)
+    const idIdx = headers.indexOf("id");
+    const parts = [];
+    for (let c = 0; c < row.length; c++) {
+      if (c === idIdx) continue;
+      parts.push(String(row[c] === null || row[c] === undefined ? "" : row[c]).trim().toLowerCase());
+    }
+    const sig = parts.join("|");
+    return sig.replace(/\|/g, "") ? `row|${sig}` : "";
+  };
+
+  for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
+    const sheet = sheets[sIdx];
+    const sheetName = sheet.getName();
+    const nameLower = sheetName.trim().toLowerCase();
+    if (sheet.getLastRow() <= 1 || sheet.getLastColumn() <= 0) {
+      porAba[sheetName] = 0;
+      continue;
+    }
+
+    let removedInSheet = 0;
+
+    // Passo 1: deduplicar por ID quando existir coluna "id"
+    const headerRow = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(h => String(h).trim().toLowerCase());
+    if (headerRow.indexOf("id") !== -1) {
+      removedInSheet += deduplicateSheetRowsFast(
+        sheet,
+        (row, headers) => {
+          const idIdx = headers.indexOf("id");
+          return idIdx !== -1 ? String(row[idIdx] || "").trim().toLowerCase() : "";
+        },
+        getGenericScore
+      );
+    }
+
+    // Passo 2: deduplicar pela chave de negócio da aba
+    removedInSheet += deduplicateSheetRowsFast(
+      sheet,
+      (row, headers) => getCompositeKeyForSheet(nameLower, row, headers),
+      getGenericScore
+    );
+
+    porAba[sheetName] = removedInSheet;
+    totalRemoved += removedInSheet;
+  }
+
+  Logger.log("removerDuplicadosTodaPlanilha concluído. Total removido: " + totalRemoved + " | Por aba: " + JSON.stringify(porAba));
+  return { totalRemoved, porAba };
+}
+
+/**
+ * Organiza e padroniza os tipos de dados de TODAS as abas da planilha:
+ * - Texto (@): códigos de contrato, IDs, siglas, descrições, objetos, etc.
+ * - Data/Hora (dd/MM/yyyy HH:mm:ss) e Data (dd/MM/yyyy)
+ * - Valor monetário ("R$" #,##0.00)
+ * - Inteiros/Códigos (0) e Quantidades (#,##0)
+ */
+function organizarFormatosTodaPlanilha(targetSheetName) {
+  const ss = getSs();
+  const sheets = targetSheetName
+    ? [ss.getSheetByName(targetSheetName)].filter(Boolean)
+    : ss.getSheets();
+  const resumo = {};
+
+  const TEXT_COLS = new Set([
+    "id", "item_id", "periodo_id", "diretoria_id", "gerencia_id",
+    "diretoria_origem_id", "diretoria_destino_id", "sigla", "nome",
+    "descricao", "objeto", "justificativa", "categoria", "unidade",
+    "unidade_demandante", "contrato", "contratada", "status", "prioridade",
+    "grau_prioridade", "tipo_contratacao", "tipo_origem", "vinculacao",
+    "observacao", "justificativa_rejeicao", "dependencia_descricao",
+    "chave", "email", "cargo", "cpf", "matricula", "numero_termo"
+  ]);
+
+  const CURRENCY_COLS = new Set([
+    "valor_unitario", "estimativa_valor", "dotacao_orcamentaria",
+    "valor_total", "valor_anterior", "valor_novo", "orcamento", "saldo", "valor"
+  ]);
+
+  const CODE_INT_COLS = new Set(["codigo", "item", "ano"]);
+  const QTY_COLS = new Set(["qtd_estimada", "quantidade", "qtd"]);
+  const DATETIME_COLS = new Set([
+    "created_at", "updated_at", "aprovado_em", "enviado_em", "timestamp", "data_hora"
+  ]);
+  const DATE_COLS = new Set(["inicio", "fim", "previsao_inicio", "data", "prazo"]);
+
+  const parseCurrencySafeGAS = (val) => {
+    if (val === null || val === undefined || val === "") return 0;
+    if (typeof val === "number") return isNaN(val) ? 0 : Math.round(val * 100) / 100;
+    if (val instanceof Date || (val && typeof val.getFullYear === "function")) {
+      return Math.round(parseSafeNumberGAS(val, 0) * 100) / 100;
+    }
+    const s = String(val).trim().replace(/[R$\s]/g, "");
+    if (!s) return 0;
+    const hasComma = s.includes(",");
+    const hasDot = s.includes(".");
+    let normalized = s;
+    if (hasComma && hasDot) {
+      if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
+        normalized = s.replace(/\./g, "").replace(",", ".");
+      } else {
+        normalized = s.replace(/,/g, "");
+      }
+    } else if (hasComma) {
+      normalized = s.replace(",", ".");
+    } else if (hasDot) {
+      const dotParts = s.split(".");
+      if (dotParts.length > 2) {
+        normalized = dotParts.join("");
+      }
+    }
+    const n = parseFloat(normalized);
+    return isNaN(n) ? 0 : Math.round(n * 100) / 100;
+  };
+
+  const parseDateSafeGAS = (val) => {
+    if (val instanceof Date && !isNaN(val.getTime())) return val;
+    if (typeof val === "string") {
+      const s = val.trim();
+      if (!s) return null;
+      const brMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+      if (brMatch) {
+        const d = new Date(
+          Number(brMatch[3]),
+          Number(brMatch[2]) - 1,
+          Number(brMatch[1]),
+          Number(brMatch[4] || 0),
+          Number(brMatch[5] || 0),
+          Number(brMatch[6] || 0)
+        );
+        return isNaN(d.getTime()) ? null : d;
+      }
+      const parsed = new Date(s);
+      return isNaN(parsed.getTime()) ? null : parsed;
+    }
+    return null;
+  };
+
+  for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
+    const sheet = sheets[sIdx];
+    const sheetName = sheet.getName();
+    const nameLower = sheetName.trim().toLowerCase();
+
+    // Não reprocessar abas de log (auditoria append-only com JSON grande)
+    if (nameLower === SHEETS.LOGS || nameLower === SHEETS.LOGS_ORCAMENTARIOS) {
+      resumo[sheetName] = { ignorado: "aba de log" };
+      continue;
+    }
+
+    try {
+      const lastRow = sheet.getLastRow();
+      const lastCol = sheet.getLastColumn();
+      if (lastRow <= 1 || lastCol <= 0) continue;
+
+      const numRows = lastRow - 1;
+      const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h || "").trim().toLowerCase());
+      let colunasFormatadas = 0;
+      let celulasAtualizadas = 0;
+
+      for (let c = 0; c < headers.length; c++) {
+        const h = headers[c];
+        if (!h) continue;
+
+        let colType = "none";
+        if (CURRENCY_COLS.has(h) && !(nameLower === SHEETS.ADMIN_CONFIG && h === "valor")) {
+          colType = "currency";
+        } else if (CODE_INT_COLS.has(h)) {
+          colType = "code";
+        } else if (QTY_COLS.has(h)) {
+          colType = "qty";
+        } else if (DATETIME_COLS.has(h)) {
+          colType = "datetime";
+        } else if (DATE_COLS.has(h)) {
+          colType = "date";
+        } else if (TEXT_COLS.has(h) || (nameLower === SHEETS.ADMIN_CONFIG && h === "valor")) {
+          colType = "text";
+        }
+
+        if (colType === "none") continue;
+
+        const colRange = sheet.getRange(2, c + 1, numRows, 1);
+
+        // Para colunas de texto: apenas aplica formato texto (@) sem reescrever células
+        if (colType === "text") {
+          colRange.setNumberFormat("@");
+          colunasFormatadas++;
+          continue;
+        }
+
+        // Para valores monetários, códigos, quantidades e datas: normaliza os dados em blocos de 3000 linhas
+        const CHUNK_SIZE = 3000;
+        for (let startRow = 2; startRow <= lastRow; startRow += CHUNK_SIZE) {
+          const rowsInChunk = Math.min(CHUNK_SIZE, lastRow - startRow + 1);
+          const chunkRange = sheet.getRange(startRow, c + 1, rowsInChunk, 1);
+          const colVals = chunkRange.getValues();
+          let changed = false;
+
+          for (let r = 0; r < colVals.length; r++) {
+            const raw = colVals[r][0];
+            if (colType === "currency") {
+              if (raw === "" || raw === null || raw === undefined) continue;
+              const parsed = parseCurrencySafeGAS(raw);
+              if (typeof raw !== "number" || Math.abs(raw - parsed) > 1e-6) {
+                colVals[r][0] = parsed;
+                changed = true;
+                celulasAtualizadas++;
+              }
+            } else if (colType === "code") {
+              if (raw === "" || raw === null || raw === undefined) continue;
+              const n = parseInt(String(raw).trim(), 10);
+              if (!isNaN(n) && raw !== n) {
+                colVals[r][0] = n;
+                changed = true;
+                celulasAtualizadas++;
+              }
+            } else if (colType === "qty") {
+              if (raw === "" || raw === null || raw === undefined) continue;
+              const parsed = parseSafeNumberGAS(raw, 0);
+              if (typeof raw !== "number" || raw !== parsed) {
+                colVals[r][0] = parsed;
+                changed = true;
+                celulasAtualizadas++;
+              }
+            } else if (colType === "datetime" || colType === "date") {
+              if (typeof raw === "string" && raw.trim() !== "") {
+                const dt = parseDateSafeGAS(raw);
+                if (dt) {
+                  colVals[r][0] = dt;
+                  changed = true;
+                  celulasAtualizadas++;
+                }
+              }
+            }
+          }
+
+          if (changed) {
+            chunkRange.setValues(colVals);
+          }
+        }
+
+        if (colType === "currency") {
+          colRange.setNumberFormat("#,##0.00").setHorizontalAlignment("right");
+        } else if (colType === "code") {
+          colRange.setNumberFormat("0").setHorizontalAlignment("center");
+        } else if (colType === "qty") {
+          colRange.setNumberFormat("#,##0").setHorizontalAlignment("right");
+        } else if (colType === "datetime") {
+          colRange.setNumberFormat("dd/MM/yyyy HH:mm:ss").setHorizontalAlignment("center");
+        } else if (colType === "date") {
+          colRange.setNumberFormat("dd/MM/yyyy").setHorizontalAlignment("center");
+        }
+        colunasFormatadas++;
+      }
+
+      resumo[sheetName] = { linhas: numRows, colunasFormatadas, celulasAtualizadas };
+    } catch (sheetErr) {
+      Logger.log("Aviso ao formatar aba " + sheetName + ": " + sheetErr);
+      resumo[sheetName] = { erro: String(sheetErr) };
+    }
+  }
+
+  Logger.log("organizarFormatosTodaPlanilha concluído: " + JSON.stringify(resumo));
+  return resumo;
+}
+
+/**
+ * Recupera e normaliza registros da aba "servicos" (especialmente aprovados):
+ * - Normaliza status ("Aprovado" / " aprovado " -> "aprovado")
+ * - Preenche diretoria_id ausente a partir de gerencias (gerencia_id / unidade_demandante)
+ * - Preenche periodo_id ausente com o período ativo
+ * - Hidrata objeto, tipo_contratacao, contrato, contratada e grau_prioridade vazios a partir de servicos_catalogo
+ */
+function repararServicosAprovadosSheet() {
+  const ss = getSs();
+  const sheet = ss.getSheetByName(SHEETS.SERVICOS);
+  if (!sheet || sheet.getLastRow() <= 1) return { repairedCount: 0 };
+
+  const gerenciasData = getSheetData(SHEETS.GERENCIAS);
+  const periodosData = getSheetData(SHEETS.PERIODOS);
+  const servCatData = getSheetData(SHEETS.SERVICOS_CATALOGO);
+
+  const gerToDir = new Map();
+  gerenciasData.forEach(g => {
+    if (g.id && g.diretoria_id) gerToDir.set(String(g.id).trim().toLowerCase(), String(g.diretoria_id).trim());
+    if (g.sigla && g.diretoria_id) gerToDir.set(String(g.sigla).trim().toLowerCase(), String(g.diretoria_id).trim());
   });
+
+  const periodoAtivo = periodosData.find(p => p.ativo === true || String(p.ativo).toLowerCase() === "true") || periodosData[0];
+  const defaultPeriodoId = periodoAtivo ? String(periodoAtivo.id || "").trim() : "";
+
+  const catByItem = new Map();
+  servCatData.forEach(c => {
+    const it = c.item !== undefined && c.item !== null ? String(c.item).trim() : "";
+    if (it) {
+      catByItem.set(it, c);
+      const parsed = parseInt(it, 10);
+      if (!isNaN(parsed)) catByItem.set(String(parsed), c);
+    }
+  });
+
+  const range = sheet.getDataRange();
+  const data = range.getValues();
+  const headers = data[0].map(h => String(h || "").trim().toLowerCase());
+
+  const idx = (name) => headers.indexOf(name);
+  const itemIdx = idx("item");
+  const dirIdx = idx("diretoria_id");
+  const gerIdx = idx("gerencia_id");
+  const unidIdx = idx("unidade_demandante");
+  const perIdx = idx("periodo_id");
+  const statusIdx = idx("status");
+  const objIdx = idx("objeto");
+  const tipoIdx = idx("tipo_contratacao");
+  const contIdx = idx("contrato");
+  const contrIdx = idx("contratada");
+  const prioIdx = idx("grau_prioridade");
+
+  let repairedCount = 0;
+  let changed = false;
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    let rowChanged = false;
+
+    if (statusIdx !== -1 && row[statusIdx] !== "" && row[statusIdx] !== null) {
+      const normStatus = String(row[statusIdx]).trim().toLowerCase();
+      if (normStatus && row[statusIdx] !== normStatus) {
+        row[statusIdx] = normStatus;
+        rowChanged = true;
+      }
+    }
+
+    if (dirIdx !== -1 && !String(row[dirIdx] || "").trim()) {
+      const gerKey = gerIdx !== -1 ? String(row[gerIdx] || "").trim().toLowerCase() : "";
+      const unidKey = unidIdx !== -1 ? String(row[unidIdx] || "").trim().toLowerCase() : "";
+      const foundDir = (gerKey && gerToDir.get(gerKey)) || (unidKey && gerToDir.get(unidKey)) || "";
+      if (foundDir) {
+        row[dirIdx] = foundDir;
+        rowChanged = true;
+      }
+    }
+
+    if (perIdx !== -1 && !String(row[perIdx] || "").trim() && defaultPeriodoId) {
+      row[perIdx] = defaultPeriodoId;
+      rowChanged = true;
+    }
+
+    if (itemIdx !== -1) {
+      const itemRaw = String(row[itemIdx] || "").trim();
+      const parsedItem = parseInt(itemRaw, 10);
+      const cat = (itemRaw && catByItem.get(itemRaw)) || (!isNaN(parsedItem) && catByItem.get(String(parsedItem))) || null;
+      if (cat) {
+        if (objIdx !== -1 && !String(row[objIdx] || "").trim() && cat.objeto) {
+          row[objIdx] = cat.objeto;
+          rowChanged = true;
+        }
+        if (tipoIdx !== -1 && !String(row[tipoIdx] || "").trim() && cat.tipo_contratacao) {
+          row[tipoIdx] = cat.tipo_contratacao;
+          rowChanged = true;
+        }
+        if (contIdx !== -1 && !String(row[contIdx] || "").trim() && cat.contrato) {
+          row[contIdx] = cat.contrato;
+          rowChanged = true;
+        }
+        if (contrIdx !== -1 && !String(row[contrIdx] || "").trim() && cat.contratada) {
+          row[contrIdx] = cat.contratada;
+          rowChanged = true;
+        }
+        if (prioIdx !== -1 && !String(row[prioIdx] || "").trim() && cat.grau_prioridade) {
+          row[prioIdx] = cat.grau_prioridade;
+          rowChanged = true;
+        }
+      }
+    }
+
+    if (rowChanged) {
+      repairedCount++;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    range.setValues(data);
+  }
+
+  Logger.log("repararServicosAprovadosSheet concluído. Linhas recuperadas: " + repairedCount);
+  return { repairedCount };
 }
 
 function appendRow(sheetName, obj) {

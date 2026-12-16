@@ -12,7 +12,13 @@ import { useMaterialDescriptions } from "@/hooks/useMaterialDescriptions";
 import { useActivityRestrictions } from "@/hooks/useActivityRestrictions";
 import getItensCatalogo, { parseSafeNumber, getAdminMiniErpConfigDb, getCategoryBudgetOwnerRules, getDiretorias, getSolicitacoesByDiretoria, getPeriodosAtivos, getGerenciasByDiretoria, getTodasGerencias, getLogsAtividades, updateSolicitacaoStatus, updateSolicitacaoStatusBulk, updateSolicitacoesBulkData, updateSolicitacao, deleteSolicitacao, deleteSolicitacoesBulk, createSolicitacao, getServicosByDiretoria, getServicosCatalogo, updateServico, deleteServico, deleteServicosBulk, updateServicosBulkData, createServico, updateServicoStatusBulk, registrarLogAtividade, transferirSolicitacoesParaGerenciaBulk, transferirServicosParaGerenciaBulk, transferirCategoriaAquisicao, transferirContratoServicos, desfazerTransferenciaAquisicao } from "@/lib/services";
 import { buildTransferOriginMapFromLogs, buildTransferOriginTag, classifySolicitacaoOrigin, detectCurrentTransferOrigin, formatTransferOriginLabel, mergeTransferOriginIntoObservacao, preserveTransferOriginInObservacao, resolveItemTransferOrigin, stripTransferOriginTags } from "@/lib/transferOrigin";
-import { buildMaterialMetadataFromLogs, resolveSolicitacaoMaterial } from "@/lib/materialIdentification";
+import { buildCatalogUniqueSignatureMap, buildMaterialMetadataFromLogs, hasValidMaterialIdentification, resolveSolicitacaoMaterial } from "@/lib/materialIdentification";
+import {
+  deduplicateCatalogoServicos,
+  deduplicateServicosById,
+  deduplicateServicosPropriosByItem,
+  normalizeServicoItemKey,
+} from "@/lib/deduplicateServicos";
 import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/common/BulkActionDialogs";
 import { ServicoEditDialog, AquisicaoEditDialog } from "@/components/common/ItemEditDialogs";
 import { DesfazerTransferenciaDialog } from "@/components/common/DesfazerTransferenciaDialog";
@@ -96,6 +102,8 @@ const DiretoriaAprovacao = () => {
   const [showOnlyZerados, setShowOnlyZerados] = useState(false);
   const [originFilter, setOriginFilter] = useState<"todos" | "transferidos" | "nativos">("todos");
   const [showOnlyTransferidosServicos, setShowOnlyTransferidosServicos] = useState(false);
+  const [ownServicosTipoFilter, setOwnServicosTipoFilter] = useState<"todos" | "renovacao" | "outros" | "novo">("todos");
+  const [servicosTipoFilter, setServicosTipoFilter] = useState<"todos" | "renovacao" | "outros" | "novo">("todos");
   const [selectedGerencia, setSelectedGerencia] = useState<string>("todas");
   const [selectedCategoria, setSelectedCategoria] = useState<string>("todas");
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
@@ -171,6 +179,8 @@ const DiretoriaAprovacao = () => {
     targetGerenciaId: string;
     targetGerenciaIds?: string[];
     incluirCustoFinanceiro?: boolean;
+    targetStatus?: SolicitacaoStatus;
+    targetTipoContratacao?: string;
     loading: boolean;
   }>({
     open: false,
@@ -601,19 +611,20 @@ const DiretoriaAprovacao = () => {
   const catalogoLookupMaps = useMemo(() => {
     const byCodigo = new Map<number, any>();
     const byId = new Map<string, any>();
+    const bySignature = buildCatalogUniqueSignatureMap(catalogoData as any[]);
     (catalogoData as any[]).forEach((c) => {
       if (c.id) byId.set(String(c.id).toLowerCase(), c);
       const cCode = Number(c.codigo);
       if (!isNaN(cCode) && cCode > 0) byCodigo.set(cCode, c);
     });
-    return { byCodigo, byId };
+    return { byCodigo, byId, bySignature };
   }, [catalogoData]);
 
   // Converter solicitações para o formato de PlanItem (apenas itens enviados para fluxo de aprovação)
   const items: PlanItem[] = useMemo(() => {
     if (!diretoria) return [];
 
-    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap } = catalogoLookupMaps;
+    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap, bySignature: catalogoBySigMap } = catalogoLookupMaps;
 
     return solicitacoes
       .filter((s: any) =>
@@ -623,15 +634,17 @@ const DiretoriaAprovacao = () => {
           Boolean(s.observacao && s.observacao.includes("[Transferido"))
         )
       )
-      .map((s: any) => {
+      .map((s: any): PlanItem | null => {
         const resolvedMaterial = resolveSolicitacaoMaterial({
           solicitacao: s,
           catalogoById: catalogoByIdMap,
           catalogoByCodigo: catalogoByCodigoMap,
+          catalogoBySignature: catalogoBySigMap,
           materialDescriptions,
           logMetadataById: materialLogMetadataById,
           defaultCategoria: "MATERIAIS DE CUSTEIO",
         });
+        if (!hasValidMaterialIdentification(resolvedMaterial)) return null;
         const codigo = resolvedMaterial.codigo;
         const catItem = resolvedMaterial.catItem;
         const descricao = resolvedMaterial.descricao || "Não identificado";
@@ -686,15 +699,16 @@ const DiretoriaAprovacao = () => {
           tipo_origem: s.tipo_origem ?? null,
           diretoria_origem_id: s.diretoria_origem_id ?? null,
           diretoria_destino_id: s.diretoria_destino_id ?? null,
-        };
-      });
+        } as PlanItem;
+      })
+      .filter((item): item is PlanItem => item !== null);
   }, [solicitacoes, diretoria, globalGerenciaMap, orcamentoConfig, diretoriaMap, categoryBudgetOwnersFromDb, materialDescriptions, gerenciaMap, catalogoLookupMaps, materialLogMetadataById, siglaUpper]);
 
   // Itens adicionados diretamente pela diretoria (rascunho, editáveis)
   const itensProprios: PlanItem[] = useMemo(() => {
     if (!diretoria) return [];
 
-    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap } = catalogoLookupMaps;
+    const { byCodigo: catalogoByCodigoMap, byId: catalogoByIdMap, bySignature: catalogoBySigMap } = catalogoLookupMaps;
     const solicitacoesRascunho = [...solicitacoes]
       .filter((s: any) => s.status === "rascunho")
       .sort((a: any, b: any) => {
@@ -710,10 +724,12 @@ const DiretoriaAprovacao = () => {
         solicitacao: s,
         catalogoById: catalogoByIdMap,
         catalogoByCodigo: catalogoByCodigoMap,
+        catalogoBySignature: catalogoBySigMap,
         materialDescriptions,
         logMetadataById: materialLogMetadataById,
         defaultCategoria: "MATERIAIS DE CUSTEIO",
       });
+      if (!hasValidMaterialIdentification(resolvedMaterial)) return;
       const codigo = resolvedMaterial.codigo;
       const catItem = resolvedMaterial.catItem;
       const descricao = resolvedMaterial.descricao || "Não identificado";
@@ -1192,15 +1208,18 @@ const DiretoriaAprovacao = () => {
         : ownServicosGerenciaId;
 
     const servicosDaDiretoria = servicosData
-      .filter((s: ServicoItem) => 
-        !diretoria?.id ||
-        (s as any).diretoria_id === diretoria?.id ||
-        s.unidadeDemandante === siglaUpper || 
-        s.diretoriaSigla === siglaUpper || 
-        ((s as any).diretorias && (s as any).diretorias.sigla === siglaUpper) ||
-        (s.gerencia_id && gerenciaMap[(s as any).gerencia_id]) ||
-        todasGerenciasDaDiretoria.some((g: any) => g.sigla === s.gerencia || g.sigla === s.unidadeDemandante || g.id === (s as any).gerencia_id)
-      )
+      .filter((s: ServicoItem) => {
+        if (!diretoria?.id) return true;
+        const sDirId = (s as any).diretoria_id;
+        if (sDirId) return String(sDirId) === String(diretoria.id);
+        return (
+          s.unidadeDemandante === siglaUpper || 
+          s.diretoriaSigla === siglaUpper || 
+          ((s as any).diretorias && (s as any).diretorias.sigla === siglaUpper) ||
+          (s.gerencia_id && gerenciaMap[(s as any).gerencia_id]) ||
+          todasGerenciasDaDiretoria.some((g: any) => g.sigla === s.gerencia || g.sigla === s.unidadeDemandante || g.id === (s as any).gerencia_id)
+        );
+      })
       .map((s: ServicoItem) => {
         const rawG = s.gerencia || (s as any).gerencia_id;
         const resolvedGer = (s.gerencia && !String(s.gerencia).includes("-") && s.gerencia !== "N/A" ? s.gerencia : undefined) ||
@@ -1217,53 +1236,64 @@ const DiretoriaAprovacao = () => {
         };
       });
     
+    const isEmptyContratoVal = (v: unknown) => {
+      const str = String(v || "").trim().toLowerCase();
+      return str === "" || str === "-" || str === "n/a" || str === "nao" || str === "não" || str === "0";
+    };
+
     const hasContratoOuContratada = (s: any) => {
-      const c = String(s.contrato || "").trim();
-      const emp = String(s.contratada || "").trim();
-      return (c !== "" && c !== "-") || (emp !== "" && emp !== "-");
+      return !isEmptyContratoVal(s.contrato) || !isEmptyContratoVal(s.contratada);
     };
 
     const isNovoServico = (s: any) => {
-      if (hasContratoOuContratada(s)) return false;
+      const tipo = String(s.tipoContratacao || s.tipo_contratacao || "").trim().toLowerCase();
+      if (tipo === "novo") return true;
+      if (tipo.includes("existente")) return false;
       const itemNum = Number(s.item);
       if (!isNaN(itemNum) && itemNum >= 9000000) return true;
+      if (hasContratoOuContratada(s)) return false;
       const itemKey = s.item !== undefined && s.item !== null ? String(s.item).trim() : "";
       if (itemKey && servicosCatalogoNovosSet.has(itemKey)) return true;
       if (itemKey && servicosCatalogoExistentesSet.has(itemKey)) return false;
-      const tipo = String(s.tipoContratacao || s.tipo_contratacao || "").trim().toLowerCase();
       return tipo.includes("novo");
     };
+
+    const catalogoUnico = deduplicateCatalogoServicos(servicosCatalogoData as any[]);
 
     if (selectedOption === "servicos_existentes") {
       if (ownServicosGerenciaId === "todas") {
         const catalogoMap = new Map<string, any>();
-        (servicosCatalogoData as any[]).forEach(c => {
-          if (c.item !== undefined && c.item !== null) {
-            catalogoMap.set(String(c.item).trim(), c);
+        catalogoUnico.forEach(c => {
+          const itemKey = normalizeServicoItemKey(c.item);
+          if (itemKey) {
+            catalogoMap.set(itemKey, c);
           }
         });
 
-        const dbExistentes = servicosDaDiretoria
-          .filter(s => !isNovoServico(s))
-          .map(s => {
-            const cat = catalogoMap.get(String(s.item || "").trim());
-            return {
-              ...s,
-              objeto: s.objeto || cat?.objeto || "",
-              contrato: s.contrato !== undefined ? s.contrato : cat?.contrato,
-              contratada: s.contratada || cat?.contratada || getContratadaFallback(s.contrato),
-              justificativa: s.justificativa || cat?.justificativa || "",
-              grauPrioridade: s.grauPrioridade || cat?.grau_prioridade || "Médio",
-              vinculacao: s.vinculacao || cat?.vinculacao || "Não",
-              estimativaValor: (s.estimativaValor !== undefined && s.estimativaValor > 0)
-                ? s.estimativaValor
-                : ((cat?.estimativa_valor !== undefined && cat.estimativa_valor > 0) ? cat.estimativa_valor : (s.estimativaValor || 0)),
-            };
-          });
+        const dbExistentes = deduplicateServicosPropriosByItem(
+          servicosDaDiretoria
+            .filter(s => !isNovoServico(s))
+            .map(s => {
+              const cat = catalogoMap.get(normalizeServicoItemKey(s.item));
+              return {
+                ...s,
+                objeto: s.objeto || cat?.objeto || "",
+                contrato: s.contrato !== undefined ? s.contrato : cat?.contrato,
+                contratada: s.contratada || cat?.contratada || getContratadaFallback(s.contrato),
+                justificativa: s.justificativa || cat?.justificativa || "",
+                grauPrioridade: s.grauPrioridade || cat?.grau_prioridade || "Médio",
+                vinculacao: s.vinculacao || cat?.vinculacao || "Não",
+                estimativaValor: (s.estimativaValor !== undefined && s.estimativaValor > 0)
+                  ? s.estimativaValor
+                  : ((cat?.estimativa_valor !== undefined && cat.estimativa_valor > 0) ? cat.estimativa_valor : (s.estimativaValor || 0)),
+              };
+            }),
+          { diretoriaSigla: siglaUpper, dgGerenciaId: dgGerencia?.id }
+        );
 
-        const dbCodesSet = new Set(dbExistentes.map(s => String(s.item || "").trim()));
-        const placeholders = (servicosCatalogoData as any[])
-          .filter(c => !isNovoServico(c) && !dbCodesSet.has(String(c.item || "").trim()))
+        const dbCodesSet = new Set(dbExistentes.map(s => normalizeServicoItemKey(s.item)).filter(Boolean));
+        const placeholders = catalogoUnico
+          .filter(c => !isNovoServico(c) && !dbCodesSet.has(normalizeServicoItemKey(c.item)))
           .map(catalogoItem => ({
             id: undefined,
             item: catalogoItem.item,
@@ -1290,7 +1320,7 @@ const DiretoriaAprovacao = () => {
         return [...dbExistentes, ...placeholders];
       }
 
-      const catalogoExistentes = (servicosCatalogoData as any[])
+      const catalogoExistentes = catalogoUnico
         .filter((catalogoItem) => !isNovoServico(catalogoItem))
         .map((catalogoItem) => {
           let servicoDb = selectedGerenciaSigla
@@ -1322,16 +1352,16 @@ const DiretoriaAprovacao = () => {
               unidadeDemandante: isDiretoriaSelected ? siglaUpper : (servicoDb.unidadeDemandante || resolvedGer),
               gerencia_id: (servicoDb as any).gerencia_id || targetGerenciaId || catalogoItem.gerencia_id,
               diretoria_id: (servicoDb as any).diretoria_id || catalogoItem.diretoria_id || diretoria.id,
-              objeto: catalogoItem.objeto || servicoDb.objeto,
-              tipoContratacao: catalogoItem.tipo_contratacao || servicoDb.tipoContratacao,
-              estimativaValor: (catalogoItem.estimativa_valor !== undefined && catalogoItem.estimativa_valor > 0)
-                ? catalogoItem.estimativa_valor
-                : servicoDb.estimativaValor,
-              grauPrioridade: catalogoItem.grau_prioridade || servicoDb.grauPrioridade,
-              vinculacao: catalogoItem.vinculacao || servicoDb.vinculacao,
-              contrato: catalogoItem.contrato !== undefined ? catalogoItem.contrato : servicoDb.contrato,
-              contratada: catalogoItem.contratada || servicoDb.contratada,
-              dependenciaDescricao: catalogoItem.dependencia_descricao !== undefined ? catalogoItem.dependencia_descricao : servicoDb.dependenciaDescricao,
+              objeto: (servicoDb.objeto && String(servicoDb.objeto).trim().length > 0) ? servicoDb.objeto : catalogoItem.objeto,
+              tipoContratacao: (servicoDb.tipoContratacao && String(servicoDb.tipoContratacao).trim() !== "") ? servicoDb.tipoContratacao : catalogoItem.tipo_contratacao,
+              estimativaValor: (servicoDb.estimativaValor !== undefined && Number(servicoDb.estimativaValor) > 0)
+                ? Number(servicoDb.estimativaValor)
+                : (catalogoItem.estimativa_valor || 0),
+              grauPrioridade: servicoDb.grauPrioridade || catalogoItem.grau_prioridade,
+              vinculacao: servicoDb.vinculacao || catalogoItem.vinculacao,
+              contrato: (servicoDb.contrato !== undefined && servicoDb.contrato !== null && servicoDb.contrato !== "") ? servicoDb.contrato : catalogoItem.contrato,
+              contratada: servicoDb.contratada || catalogoItem.contratada,
+              dependenciaDescricao: (servicoDb.dependenciaDescricao !== undefined && servicoDb.dependenciaDescricao !== "") ? servicoDb.dependenciaDescricao : catalogoItem.dependencia_descricao,
               justificativa: servicoDb.justificativa || catalogoItem.justificativa || "",
             };
           }
@@ -1359,44 +1389,51 @@ const DiretoriaAprovacao = () => {
           } as unknown as ServicoItem;
         });
 
-      const catalogoExistentesItemsSet = new Set(catalogoExistentes.map(s => String(s.item || "").trim()));
-      const customExistentes = servicosDaDiretoria.filter(s => 
-        !isNovoServico(s) && 
-        !catalogoExistentesItemsSet.has(String(s.item || "").trim()) &&
-        (!isDiretoriaSelected || s.gerencia === siglaUpper || s.unidadeDemandante === siglaUpper || (dgGerencia && (s as any).gerencia_id === dgGerencia.id))
+      const catalogoExistentesItemsSet = new Set(catalogoExistentes.map(s => normalizeServicoItemKey(s.item)).filter(Boolean));
+      const customExistentes = deduplicateServicosPropriosByItem(
+        servicosDaDiretoria.filter(s => 
+          !isNovoServico(s) && 
+          !catalogoExistentesItemsSet.has(normalizeServicoItemKey(s.item)) &&
+          (!isDiretoriaSelected || s.gerencia === siglaUpper || s.unidadeDemandante === siglaUpper || (dgGerencia && (s as any).gerencia_id === dgGerencia.id))
+        ),
+        { diretoriaSigla: siglaUpper, dgGerenciaId: dgGerencia?.id }
       );
       return [...catalogoExistentes, ...customExistentes];
     } else if (selectedOption === "servicos_novos") {
       if (ownServicosGerenciaId === "todas") {
         const catalogoMap = new Map<string, any>();
-        (servicosCatalogoData as any[]).forEach(c => {
-          if (c.item !== undefined && c.item !== null) {
-            catalogoMap.set(String(c.item).trim(), c);
+        catalogoUnico.forEach(c => {
+          const itemKey = normalizeServicoItemKey(c.item);
+          if (itemKey) {
+            catalogoMap.set(itemKey, c);
           }
         });
 
-        const dbNovos = servicosDaDiretoria
-          .filter(s => isNovoServico(s))
-          .map(s => {
-            const cat = catalogoMap.get(String(s.item || "").trim());
-            return {
-              ...s,
-              objeto: s.objeto || cat?.objeto || "",
-              tipoContratacao: "Novo",
-              contrato: s.contrato !== undefined ? s.contrato : cat?.contrato,
-              contratada: s.contratada || cat?.contratada || getContratadaFallback(s.contrato),
-              justificativa: s.justificativa || cat?.justificativa || "",
-              grauPrioridade: s.grauPrioridade || cat?.grau_prioridade || "Médio",
-              vinculacao: s.vinculacao || cat?.vinculacao || "Não",
-              estimativaValor: (s.estimativaValor !== undefined && s.estimativaValor > 0)
-                ? s.estimativaValor
-                : ((cat?.estimativa_valor !== undefined && cat.estimativa_valor > 0) ? cat.estimativa_valor : (s.estimativaValor || 0)),
-            };
-          });
+        const dbNovos = deduplicateServicosPropriosByItem(
+          servicosDaDiretoria
+            .filter(s => isNovoServico(s))
+            .map(s => {
+              const cat = catalogoMap.get(normalizeServicoItemKey(s.item));
+              return {
+                ...s,
+                objeto: s.objeto || cat?.objeto || "",
+                tipoContratacao: (s.tipoContratacao && String(s.tipoContratacao).trim() !== "" && String(s.tipoContratacao).trim() !== "-") ? s.tipoContratacao : "Novo",
+                contrato: s.contrato !== undefined ? s.contrato : cat?.contrato,
+                contratada: s.contratada || cat?.contratada || getContratadaFallback(s.contrato),
+                justificativa: s.justificativa || cat?.justificativa || "",
+                grauPrioridade: s.grauPrioridade || cat?.grau_prioridade || "Médio",
+                vinculacao: s.vinculacao || cat?.vinculacao || "Não",
+                estimativaValor: (s.estimativaValor !== undefined && s.estimativaValor > 0)
+                  ? s.estimativaValor
+                  : ((cat?.estimativa_valor !== undefined && cat.estimativa_valor > 0) ? cat.estimativa_valor : (s.estimativaValor || 0)),
+              };
+            }),
+          { diretoriaSigla: siglaUpper, dgGerenciaId: dgGerencia?.id }
+        );
 
-        const dbCodesSet = new Set(dbNovos.map(s => String(s.item || "").trim()));
-        const placeholdersNovos = (servicosCatalogoData as any[])
-          .filter(c => isNovoServico(c) && !dbCodesSet.has(String(c.item || "").trim()))
+        const dbCodesSet = new Set(dbNovos.map(s => normalizeServicoItemKey(s.item)).filter(Boolean));
+        const placeholdersNovos = catalogoUnico
+          .filter(c => isNovoServico(c) && !dbCodesSet.has(normalizeServicoItemKey(c.item)))
           .map(catalogoItem => ({
             id: undefined,
             item: catalogoItem.item,
@@ -1423,7 +1460,7 @@ const DiretoriaAprovacao = () => {
         return [...dbNovos, ...placeholdersNovos];
       }
 
-      const catalogoNovos = (servicosCatalogoData as any[])
+      const catalogoNovos = catalogoUnico
         .filter((catalogoItem) => isNovoServico(catalogoItem))
         .map((catalogoItem) => {
           let servicoDb = selectedGerenciaSigla
@@ -1455,16 +1492,16 @@ const DiretoriaAprovacao = () => {
               unidadeDemandante: isDiretoriaSelected ? siglaUpper : (servicoDb.unidadeDemandante || resolvedGer),
               gerencia_id: (servicoDb as any).gerencia_id || targetGerenciaId || catalogoItem.gerencia_id,
               diretoria_id: (servicoDb as any).diretoria_id || catalogoItem.diretoria_id || diretoria.id,
-              objeto: catalogoItem.objeto || servicoDb.objeto,
-              tipoContratacao: "Novo",
-              estimativaValor: (catalogoItem.estimativa_valor !== undefined && catalogoItem.estimativa_valor > 0)
-                ? catalogoItem.estimativa_valor
-                : servicoDb.estimativaValor,
-              grauPrioridade: catalogoItem.grau_prioridade || servicoDb.grauPrioridade,
-              vinculacao: catalogoItem.vinculacao || servicoDb.vinculacao,
-              contrato: catalogoItem.contrato !== undefined ? catalogoItem.contrato : servicoDb.contrato,
-              contratada: catalogoItem.contratada || servicoDb.contratada,
-              dependenciaDescricao: catalogoItem.dependencia_descricao !== undefined ? catalogoItem.dependencia_descricao : servicoDb.dependenciaDescricao,
+              objeto: (servicoDb.objeto && String(servicoDb.objeto).trim().length > 0) ? servicoDb.objeto : catalogoItem.objeto,
+              tipoContratacao: (servicoDb.tipoContratacao && String(servicoDb.tipoContratacao).trim() !== "" && String(servicoDb.tipoContratacao).trim() !== "-") ? servicoDb.tipoContratacao : "Novo",
+              estimativaValor: (servicoDb.estimativaValor !== undefined && Number(servicoDb.estimativaValor) > 0)
+                ? Number(servicoDb.estimativaValor)
+                : (catalogoItem.estimativa_valor || 0),
+              grauPrioridade: servicoDb.grauPrioridade || catalogoItem.grau_prioridade,
+              vinculacao: servicoDb.vinculacao || catalogoItem.vinculacao,
+              contrato: (servicoDb.contrato !== undefined && servicoDb.contrato !== null && servicoDb.contrato !== "") ? servicoDb.contrato : catalogoItem.contrato,
+              contratada: servicoDb.contratada || catalogoItem.contratada,
+              dependenciaDescricao: (servicoDb.dependenciaDescricao !== undefined && servicoDb.dependenciaDescricao !== "") ? servicoDb.dependenciaDescricao : catalogoItem.dependencia_descricao,
               justificativa: servicoDb.justificativa || catalogoItem.justificativa || "",
             };
           }
@@ -1491,19 +1528,34 @@ const DiretoriaAprovacao = () => {
             contratada: catalogoItem.contratada,
           } as unknown as ServicoItem;
         });
-      const catalogoNovosItemsSet = new Set(catalogoNovos.map(s => Number(s.item)));
-      const customNovos = servicosDaDiretoria.filter(s => 
-        isNovoServico(s) && 
-        !servicosCatalogoSet.has(String(s.item || "").trim()) && 
-        !catalogoNovosItemsSet.has(Number(s.item)) &&
-        (!isDiretoriaSelected || s.gerencia === siglaUpper || s.unidadeDemandante === siglaUpper || (dgGerencia && (s as any).gerencia_id === dgGerencia.id))
+      const catalogoNovosItemsSet = new Set(catalogoNovos.map(s => normalizeServicoItemKey(s.item)).filter(Boolean));
+      const customNovos = deduplicateServicosPropriosByItem(
+        servicosDaDiretoria.filter(s => 
+          isNovoServico(s) && 
+          !servicosCatalogoSet.has(String(s.item || "").trim()) && 
+          !catalogoNovosItemsSet.has(normalizeServicoItemKey(s.item)) &&
+          (!isDiretoriaSelected || s.gerencia === siglaUpper || s.unidadeDemandante === siglaUpper || (dgGerencia && (s as any).gerencia_id === dgGerencia.id))
+        ),
+        { diretoriaSigla: siglaUpper, dgGerenciaId: dgGerencia?.id }
       );
       return [...catalogoNovos, ...customNovos];
     }
     return [];
   }, [servicosData, diretoria, siglaUpper, selectedOption, servicosCatalogoData, servicosCatalogoSet, gerenciaMap, ownServicosGerenciaId, todasGerenciasDaDiretoria]);
 
-  const servicosProprios = useMemo(() => {
+  const classifyServicoTipoFilter = (s: ServicoItem): { bucket: "renovacao" | "outros" | "novo"; label: string } => {
+    const raw = String(s.tipoContratacao || (s as any).tipo_contratacao || "").trim();
+    const low = raw.toLowerCase();
+    if (low.includes("renov")) {
+      return { bucket: "renovacao", label: raw || "Renovação" };
+    }
+    if (low.includes("novo")) {
+      return { bucket: "novo", label: raw || "Novo" };
+    }
+    return { bucket: "outros", label: raw && raw !== "-" ? raw : "Outros" };
+  };
+
+  const servicosPropriosBeforeTipo = useMemo(() => {
     let list = servicosPropriosBase;
     
     if (ownServicosGerenciaId !== "todas") {
@@ -1571,6 +1623,21 @@ const DiretoriaAprovacao = () => {
     return list;
   }, [servicosPropriosBase, ownServicosShowOnlyAprovados, ownServicosGerenciaId, ownServicosShowOnlyZerados, ownServicosShowOnlyComValor, gerenciaMap, debouncedOwnServicosSearchTerm, todasGerenciasDaDiretoria, siglaUpper, diretoria]);
 
+  const ownServicosTipoCounts = useMemo(() => {
+    const counts = { todos: servicosPropriosBeforeTipo.length, renovacao: 0, outros: 0, novo: 0 };
+    servicosPropriosBeforeTipo.forEach((s) => {
+      counts[classifyServicoTipoFilter(s).bucket]++;
+    });
+    return counts;
+  }, [servicosPropriosBeforeTipo]);
+
+  const servicosProprios = useMemo(() => {
+    if (ownServicosTipoFilter === "todos") return servicosPropriosBeforeTipo;
+    return servicosPropriosBeforeTipo.filter(
+      (s) => classifyServicoTipoFilter(s).bucket === ownServicosTipoFilter
+    );
+  }, [servicosPropriosBeforeTipo, ownServicosTipoFilter]);
+
   const ownServicosPaginationData = useMemo(() => {
     const totalItems = servicosProprios.length;
     const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
@@ -1603,9 +1670,10 @@ const DiretoriaAprovacao = () => {
       }
     });
 
-    return servicosData
-      .filter((s: ServicoItem) => s.status !== "rascunho" || Boolean(s.observacao && s.observacao.includes("[Transferido")))
-      .map((s: ServicoItem) => {
+    return deduplicateServicosById(
+      servicosData
+        .filter((s: ServicoItem) => s.status !== "rascunho" || Boolean(s.observacao && s.observacao.includes("[Transferido")))
+        .map((s: ServicoItem) => {
         const rawG = s.gerencia || (s as any).gerencia_id;
         const resolvedGer = (s.gerencia && !String(s.gerencia).includes("-") && s.gerencia !== "N/A" ? s.gerencia : undefined) ||
           (gerenciaMap[rawG] && gerenciaMap[rawG] !== "N/A" ? gerenciaMap[rawG] : undefined) ||
@@ -1617,30 +1685,35 @@ const DiretoriaAprovacao = () => {
           siglaUpper;
         
         const itemKey = s.item !== undefined && s.item !== null ? String(s.item).trim() : "";
-        const catItem = (s.id && catalogoMapById.get(String(s.id).toLowerCase())) || (itemKey ? catalogoMapByItem.get(itemKey) : null);
+        const itemNum = Number(itemKey);
+        const catCandidate = (s.id && catalogoMapById.get(String(s.id).toLowerCase())) || (itemKey ? catalogoMapByItem.get(itemKey) : null);
+        // Para novos serviços (>= 9000000), cada gerência inicia sua própria numeração: só usa catCandidate se o objeto também bater
+        const catItem = catCandidate && (!isNaN(itemNum) && itemNum >= 9000000 && s.objeto && catCandidate.objeto && String(s.objeto).trim().toLowerCase() !== String(catCandidate.objeto).trim().toLowerCase())
+          ? null
+          : catCandidate;
 
         if (catItem) {
+          const sEst = s.estimativaValor !== undefined && s.estimativaValor !== null ? Number(s.estimativaValor) : 0;
+          const sDot = s.dotacaoOrcamentaria !== undefined && s.dotacaoOrcamentaria !== null ? Number(s.dotacaoOrcamentaria) : 0;
           return {
             ...s,
             gerencia: resolvedGer,
             gerencia_id: (s as any).gerencia_id,
             diretoria_id: (s as any).diretoria_id,
             unidadeDemandante: s.unidadeDemandante || resolvedGer,
-            objeto: (catItem.objeto && String(catItem.objeto).trim().length > 0) ? catItem.objeto : s.objeto,
-            tipoContratacao: catItem.tipo_contratacao || catItem.tipoContratacao || s.tipoContratacao || "Serviço",
-            estimativaValor: (catItem.estimativa_valor !== undefined && catItem.estimativa_valor !== null && Number(catItem.estimativa_valor) > 0)
-              ? Number(catItem.estimativa_valor)
-              : (s.estimativaValor !== undefined && Number(s.estimativaValor) > 0 ? Number(s.estimativaValor) : 0),
-            dotacaoOrcamentaria: (catItem.dotacao_orcamentaria !== undefined && catItem.dotacao_orcamentaria !== null && Number(catItem.dotacao_orcamentaria) > 0)
-              ? Number(catItem.dotacao_orcamentaria)
-              : (catItem.estimativa_valor !== undefined && catItem.estimativa_valor !== null && Number(catItem.estimativa_valor) > 0)
-                ? Number(catItem.estimativa_valor)
-                : (s.dotacaoOrcamentaria || s.estimativaValor || 0),
-            grauPrioridade: catItem.grau_prioridade || catItem.grauPrioridade || s.grauPrioridade || "Baixo",
-            vinculacao: catItem.vinculacao || s.vinculacao || "Não",
-            dependenciaDescricao: catItem.dependencia_descricao !== undefined ? catItem.dependencia_descricao : s.dependenciaDescricao,
-            contrato: (catItem.contrato !== undefined && catItem.contrato !== null && catItem.contrato !== "") ? catItem.contrato : s.contrato,
-            contratada: catItem.contratada || s.contratada || getContratadaFallback(catItem.contrato || s.contrato),
+            objeto: (s.objeto && String(s.objeto).trim().length > 0) ? s.objeto : (catItem.objeto || ""),
+            tipoContratacao: (s.tipoContratacao && String(s.tipoContratacao).trim() !== "" && String(s.tipoContratacao).trim() !== "-") ? s.tipoContratacao : (catItem.tipo_contratacao || catItem.tipoContratacao || s.tipoContratacao || "Serviço"),
+            estimativaValor: sEst > 0
+              ? sEst
+              : ((catItem.estimativa_valor !== undefined && catItem.estimativa_valor !== null && Number(catItem.estimativa_valor) > 0) ? Number(catItem.estimativa_valor) : 0),
+            dotacaoOrcamentaria: sDot > 0
+              ? sDot
+              : (sEst > 0 ? sEst : ((catItem.dotacao_orcamentaria !== undefined && catItem.dotacao_orcamentaria !== null && Number(catItem.dotacao_orcamentaria) > 0) ? Number(catItem.dotacao_orcamentaria) : ((catItem.estimativa_valor !== undefined && catItem.estimativa_valor !== null && Number(catItem.estimativa_valor) > 0) ? Number(catItem.estimativa_valor) : 0))),
+            grauPrioridade: s.grauPrioridade || catItem.grau_prioridade || catItem.grauPrioridade || "Baixo",
+            vinculacao: s.vinculacao || catItem.vinculacao || "Não",
+            dependenciaDescricao: (s.dependenciaDescricao !== undefined && s.dependenciaDescricao !== "") ? s.dependenciaDescricao : catItem.dependencia_descricao,
+            contrato: (s.contrato !== undefined && s.contrato !== null && s.contrato !== "") ? s.contrato : catItem.contrato,
+            contratada: s.contratada || catItem.contratada || getContratadaFallback(s.contrato || catItem.contrato),
           };
         }
 
@@ -1652,22 +1725,30 @@ const DiretoriaAprovacao = () => {
           unidadeDemandante: s.unidadeDemandante || resolvedGer,
           contratada: s.contratada || getContratadaFallback(s.contrato),
         };
-      });
+      })
+    );
   }, [servicosData, servicosCatalogoData, gerenciaMap]);
 
   const isNovoServicoItem = (s: ServicoItem) => {
-    const c = String(s.contrato || (s as any).contrato || "").trim();
-    const emp = String(s.contratada || (s as any).contratada || "").trim();
-    if ((c !== "" && c !== "-") || (emp !== "" && emp !== "-")) return false;
+    const tipo = String(s.tipoContratacao || (s as any).tipo_contratacao || "").trim().toLowerCase();
+    if (tipo === "novo") return true;
+    if (tipo.includes("existente")) return false;
 
     const itemNum = Number(s.item);
     if (!isNaN(itemNum) && itemNum >= 9000000) return true;
+
+    const isEmptyVal = (v: unknown) => {
+      const str = String(v || "").trim().toLowerCase();
+      return str === "" || str === "-" || str === "n/a" || str === "nao" || str === "não" || str === "0";
+    };
+    if (!isEmptyVal(s.contrato || (s as any).contrato) || !isEmptyVal(s.contratada || (s as any).contratada)) {
+      return false;
+    }
 
     const itemKey = s.item !== undefined && s.item !== null ? String(s.item).trim() : "";
     if (itemKey && servicosCatalogoNovosSet.has(itemKey)) return true;
     if (itemKey && servicosCatalogoExistentesSet.has(itemKey)) return false;
 
-    const tipo = String(s.tipoContratacao || (s as any).tipo_contratacao || "").trim().toLowerCase();
     if (tipo.includes("novo")) return true;
     return false;
   };
@@ -1682,7 +1763,7 @@ const DiretoriaAprovacao = () => {
     return servicosRecebidosBase;
   }, [servicosRecebidosBase, selectedOption, servicosCatalogoNovosSet, servicosCatalogoExistentesSet, servicosCatalogoSet]);
 
-  const filteredServicos = useMemo(() => {
+  const filteredServicosBeforeTipo = useMemo(() => {
     let list = servicosRecebidosPorTipo;
     if (selectedGerencia !== "todas") {
       const dgGerencia = gerenciasData.find((g: any) => g.sigla === siglaUpper);
@@ -1721,12 +1802,41 @@ const DiretoriaAprovacao = () => {
       });
     }
 
-    return list;
+    const seenComposite = new Set<string>();
+    const dedupedRecebidos: ServicoItem[] = [];
+    for (const s of deduplicateServicosById(list)) {
+      const itemKey = normalizeServicoItemKey(s.item);
+      const gerKey = String((s as any).gerencia_id || s.gerencia || s.unidadeDemandante || "").trim().toLowerCase();
+      const stKey = String(s.status || "").trim().toLowerCase();
+      const objKey = String(s.objeto || "").trim().toLowerCase().slice(0, 120);
+      if (itemKey) {
+        const compKey = `${itemKey}|${gerKey}|${stKey}|${objKey}`;
+        if (seenComposite.has(compKey)) continue;
+        seenComposite.add(compKey);
+      }
+      dedupedRecebidos.push(s);
+    }
+    return dedupedRecebidos;
   }, [servicosRecebidosPorTipo, selectedGerencia, showOnlyTransferidosServicos, gerenciasData, siglaUpper, diretoria, gerenciaMap, debouncedServicosRecebidosSearchTerm]);
+
+  const servicosTipoCounts = useMemo(() => {
+    const counts = { todos: filteredServicosBeforeTipo.length, renovacao: 0, outros: 0, novo: 0 };
+    filteredServicosBeforeTipo.forEach((s) => {
+      counts[classifyServicoTipoFilter(s).bucket]++;
+    });
+    return counts;
+  }, [filteredServicosBeforeTipo]);
+
+  const filteredServicos = useMemo(() => {
+    if (servicosTipoFilter === "todos") return filteredServicosBeforeTipo;
+    return filteredServicosBeforeTipo.filter(
+      (s) => classifyServicoTipoFilter(s).bucket === servicosTipoFilter
+    );
+  }, [filteredServicosBeforeTipo, servicosTipoFilter]);
 
   useEffect(() => {
     setServicosCurrentPage(1);
-  }, [selectedGerencia, debouncedServicosRecebidosSearchTerm]);
+  }, [selectedGerencia, debouncedServicosRecebidosSearchTerm, servicosTipoFilter]);
 
 
 
@@ -2964,11 +3074,11 @@ const DiretoriaAprovacao = () => {
 
       const created = await createServico({
         periodo_id: periodAtivo.id,
-        diretoria_id: diretoria.id,
-        gerencia_id: gerenciaIdAlvo,
+        diretoria_id: updates.diretoria_id || diretoria.id,
+        gerencia_id: updates.gerencia_id || gerenciaIdAlvo,
         item: catalogoItem.item,
         tipo_contratacao: updates.tipoContratacao !== undefined ? updates.tipoContratacao : (catalogoItem.tipoContratacao || catalogoItem.tipo_contratacao || ""),
-        unidade_demandante: gerenciaSiglaAlvo,
+        unidade_demandante: updates.unidade_demandante || gerenciaSiglaAlvo,
         objeto: updates.objeto !== undefined ? updates.objeto : (catalogoItem.objeto || ""),
         justificativa: updates.justificativa !== undefined ? updates.justificativa : (catalogoItem.justificativa || null),
         contrato: updates.contrato !== undefined ? updates.contrato : (catalogoItem.contrato || null),
@@ -3398,6 +3508,67 @@ const DiretoriaAprovacao = () => {
       targetDiretoriaIds: firstDest ? [firstDest] : [],
       targetGerenciaId: defaultGerenciaId,
       targetGerenciaIds: defaultGerenciaId ? [defaultGerenciaId] : [],
+      loading: false,
+    });
+  };
+
+  const handleOpenTransferServicoAprovadoDialog = (servico: ServicoItem) => {
+    // Transfere para o tipo oposto: Existentes -> Novos Serviços | Novos -> Serviços Existentes
+    const isFromExistentes = selectedOption === "servicos_existentes";
+    const targetTipo = isFromExistentes ? "servicos_novos" : "servicos_existentes";
+    const targetTipoContratacao = isFromExistentes ? "Novo" : "Serviço Existente";
+    const defaultDirId = diretoria?.id || "";
+    const defaultDirObj = (diretorias as any[]).find(d => d.id === defaultDirId);
+    const destGers = (todasGerenciasData as any[]).filter(g => String(g.diretoria_id) === String(defaultDirId));
+    const defaultGerenciaId = (servico as any).gerencia_id || defaultDirObj?.id || destGers[0]?.id || "";
+
+    setTransferDialog({
+      open: true,
+      tipo: targetTipo,
+      item: servico,
+      isBulk: false,
+      modo: "item",
+      sourceDiretoriaId: diretoria?.id || "",
+      targetDiretoriaId: defaultDirId,
+      targetDiretoriaIds: defaultDirId ? [defaultDirId] : [],
+      targetGerenciaId: defaultGerenciaId,
+      targetGerenciaIds: defaultGerenciaId ? [defaultGerenciaId] : [],
+      targetStatus: "aprovado",
+      targetTipoContratacao,
+      loading: false,
+    });
+  };
+
+  const handleOpenBulkTransferServicosAprovadoDialog = (
+    source: "servicos_proprios" | "servicos_recebidos"
+  ) => {
+    const count = selectedServicos.size;
+    if (count === 0) return;
+
+    // Transfere para o tipo oposto: Existentes -> Novos Serviços | Novos -> Serviços Existentes
+    const isFromExistentes = selectedOption === "servicos_existentes";
+    const targetTipo = isFromExistentes ? "servicos_novos" : "servicos_existentes";
+    const targetTipoContratacao = isFromExistentes ? "Novo" : "Serviço Existente";
+    const defaultDirId = diretoria?.id || "";
+    const defaultDirObj = (diretorias as any[]).find(d => d.id === defaultDirId);
+    const destGers = (todasGerenciasData as any[]).filter(g => String(g.diretoria_id) === String(defaultDirId));
+    const defaultGerenciaId = defaultDirObj?.id || destGers[0]?.id || "";
+
+    setTransferDialog({
+      open: true,
+      tipo: targetTipo,
+      item: null,
+      isBulk: true,
+      modo: "bulk",
+      bulkSource: source,
+      bulkCount: count,
+      sourceDiretoriaId: diretoria?.id || "",
+      targetDiretoriaId: defaultDirId,
+      targetDiretoriaIds: defaultDirId ? [defaultDirId] : [],
+      targetGerenciaId: defaultGerenciaId,
+      targetGerenciaIds: defaultGerenciaId ? [defaultGerenciaId] : [],
+      targetStatus: "aprovado",
+      targetTipoContratacao,
       loading: false,
     });
   };
@@ -4155,9 +4326,42 @@ const DiretoriaAprovacao = () => {
             description: `${ids.length} item(ns) transferido(s) para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
           });
         } else if (bulkSource === "servicos_proprios" || bulkSource === "servicos_recebidos") {
-          const ids = Array.from(selectedServicos).filter(Boolean);
-          if (ids.length > 0) {
-            await transferirServicosParaGerenciaBulk(ids, effectiveTargetGerId, finalTargetDirId, siglaUpper);
+          const selectedArray = Array.from(selectedServicos).filter(Boolean);
+          const novoStatus: SolicitacaoStatus = transferDialog.targetStatus || "rascunho";
+          const uuidIds: string[] = [];
+          const itemCodes: string[] = [];
+
+          for (const rawId of selectedArray) {
+            const strId = String(rawId);
+            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(strId)) {
+              uuidIds.push(strId);
+            } else {
+              itemCodes.push(strId);
+            }
+          }
+
+          if (uuidIds.length > 0) {
+            await transferirServicosParaGerenciaBulk(
+              uuidIds,
+              effectiveTargetGerId,
+              finalTargetDirId,
+              siglaUpper,
+              novoStatus,
+              false,
+              transferDialog.targetTipoContratacao
+            );
+          }
+
+          const tagOrigem = `[Transferido da Diretoria ${siglaUpper}]`;
+          for (const code of itemCodes) {
+            await ensureServicoDiretoria(Number(code) || code, {
+              status: novoStatus,
+              gerencia_id: effectiveTargetGerId,
+              diretoria_id: finalTargetDirId,
+              unidade_demandante: gerenciaDestinoSigla,
+              observacao: tagOrigem,
+              ...(transferDialog.targetTipoContratacao ? { tipoContratacao: transferDialog.targetTipoContratacao } : {}),
+            });
           }
 
           setSelectedServicos(new Set());
@@ -4172,7 +4376,10 @@ const DiretoriaAprovacao = () => {
 
           toast({
             title: "Transferência em massa concluída",
-            description: `${ids.length} serviço(s) transferido(s) para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
+            description:
+              novoStatus === "aprovado"
+                ? `${selectedArray.length} serviço(s) transferido(s) diretamente para Aprovados na Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`
+                : `${selectedArray.length} serviço(s) transferido(s) para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
           });
         }
 
@@ -4261,6 +4468,7 @@ const DiretoriaAprovacao = () => {
           description: `Item transferido para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
         });
       } else {
+        const novoStatus: SolicitacaoStatus = transferDialog.targetStatus || "rascunho";
         const tagOrigem = `[Transferido da Diretoria ${siglaUpper}]`;
         const servicoItem = item as ServicoItem;
         const servicoId = servicoItem.id;
@@ -4269,22 +4477,25 @@ const DiretoriaAprovacao = () => {
 
         if (!servicoId && servicoItem.item) {
           await ensureServicoDiretoria(servicoItem.item, {
-            status: "rascunho",
+            status: novoStatus,
             gerencia_id: effectiveTargetGerId,
             diretoria_id: finalTargetDirId,
+            unidade_demandante: gerenciaDestinoSigla,
             observacao: novaObs,
+            ...(transferDialog.targetTipoContratacao ? { tipoContratacao: transferDialog.targetTipoContratacao } : {}),
           });
         } else if (servicoId) {
           await updateServico(servicoId, {
-            status: "rascunho",
+            status: novoStatus,
             gerencia_id: effectiveTargetGerId,
             diretoria_id: finalTargetDirId,
             observacao: novaObs,
-          });
+            ...(transferDialog.targetTipoContratacao ? { tipo_contratacao: transferDialog.targetTipoContratacao } : {}),
+          } as any);
         }
 
         await registrarLogAtividade("TRANSFERIR", "servicos", servicoId || String(servicoItem.item), {
-          acao: "transferir_para_gerencia",
+          acao: novoStatus === "aprovado" ? "transferir_servico_aprovado" : "transferir_para_gerencia",
           item_numero: servicoItem.item,
           objeto: servicoItem.objeto,
           diretoria_destino_id: finalTargetDirId,
@@ -4292,14 +4503,21 @@ const DiretoriaAprovacao = () => {
           gerencia_destino_id: effectiveTargetGerId,
           gerencia_destino_sigla: gerenciaDestinoSigla,
           status_anterior: servicoItem.status,
-          status_novo: "rascunho",
+          status_novo: novoStatus,
         });
 
         queryClient.setQueryData(servicosQueryKey, (old: any) => {
           if (!Array.isArray(old)) return old;
           return old.map((s: any) =>
             s.id === servicoId || (servicoItem.item && s.item === servicoItem.item)
-              ? { ...s, status: "rascunho", diretoria_id: finalTargetDirId, gerencia_id: effectiveTargetGerId, gerencia: gerenciaDestinoSigla }
+              ? {
+                  ...s,
+                  status: novoStatus,
+                  diretoria_id: finalTargetDirId,
+                  gerencia_id: effectiveTargetGerId,
+                  gerencia: gerenciaDestinoSigla,
+                  ...(transferDialog.targetTipoContratacao ? { tipoContratacao: transferDialog.targetTipoContratacao, tipo_contratacao: transferDialog.targetTipoContratacao } : {}),
+                }
               : s
           );
         });
@@ -4315,7 +4533,10 @@ const DiretoriaAprovacao = () => {
 
         toast({
           title: "Transferência realizada",
-          description: `Serviço transferido para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
+          description:
+            novoStatus === "aprovado"
+              ? `Serviço transferido diretamente para Aprovados na Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`
+              : `Serviço transferido para a Diretoria ${dirDestinoSigla} (${gerenciaDestinoSigla}) com sucesso.`,
         });
       }
 
@@ -4343,6 +4564,10 @@ const DiretoriaAprovacao = () => {
                   ? "Transferir Categoria para outra Diretoria"
                   : transferDialog.modo === "contrato"
                   ? "Transferir Contrato para outra Diretoria"
+                  : transferDialog.targetStatus === "aprovado"
+                  ? (transferDialog.tipo === "servicos_novos"
+                    ? "Transferir para Novos Serviços"
+                    : "Transferir para Serviços Existentes")
                   : transferDialog.isBulk
                   ? "Transferir Itens para outra Diretoria / Gerência"
                   : "Transferir para outra Diretoria / Gerência"}
@@ -4352,6 +4577,10 @@ const DiretoriaAprovacao = () => {
                   ? "Transfere todos os itens e o custo financeiro da categoria selecionada para outra Diretoria e Gerência."
                   : transferDialog.modo === "contrato"
                   ? "Transfere todos os serviços e o custo financeiro do contrato selecionado para outra Diretoria e Gerência."
+                  : transferDialog.targetStatus === "aprovado"
+                  ? (transferDialog.isBulk
+                    ? `Os ${transferDialog.bulkCount} serviço(s) selecionado(s) serão transferidos diretamente para os "Aprovados" da Diretoria de destino.`
+                    : `O serviço selecionado será transferido diretamente para os "Aprovados" da Diretoria de destino.`)
                   : transferDialog.isBulk
                   ? `Os ${transferDialog.bulkCount} registros selecionados e seus respectivos custos serão transferidos para o destino.`
                   : "O registro selecionado e seu custo financeiro serão transferidos para a Diretoria e Gerência de destino."}
@@ -5415,6 +5644,9 @@ const DiretoriaAprovacao = () => {
                 <SortableTableHead className="px-4 py-3 text-left text-sm font-semibold cursor-pointer hover:text-gray-900" field="objeto" sortConfig={sortConfig} onRequestSort={requestSort}>
                   Objeto / Justificativa
                 </SortableTableHead>
+                <SortableTableHead className="px-4 py-3 text-left text-sm font-semibold cursor-pointer hover:text-gray-900 w-28" field="tipoContratacao" sortConfig={sortConfig} onRequestSort={requestSort}>
+                  Tipo
+                </SortableTableHead>
                 <SortableTableHead className="px-4 py-3 text-left text-sm font-semibold cursor-pointer hover:text-gray-900" field="gerencia" sortConfig={sortConfig} onRequestSort={requestSort}>
                   Gerência
                 </SortableTableHead>
@@ -5486,6 +5718,22 @@ const DiretoriaAprovacao = () => {
                         )}
                       </>
                     )}
+                  </td>
+                  <td className="px-4 py-3 text-sm whitespace-nowrap">
+                    {(() => {
+                      const tipoInfo = classifyServicoTipoFilter(servico);
+                      const badgeCls =
+                        tipoInfo.bucket === "renovacao"
+                          ? "bg-blue-50 text-blue-700 border-blue-200"
+                          : tipoInfo.bucket === "novo"
+                          ? "bg-purple-50 text-purple-700 border-purple-200"
+                          : "bg-slate-100 text-slate-700 border-slate-200";
+                      return (
+                        <Badge variant="outline" className={`text-xs font-medium ${badgeCls}`}>
+                          {tipoInfo.label}
+                        </Badge>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3 text-sm font-medium">
                     {(() => {
@@ -5589,6 +5837,21 @@ const DiretoriaAprovacao = () => {
                         onClick={() => handleOpenTransferDialog(servico, selectedOption === "servicos_novos" ? "servicos_novos" : "servicos_existentes")}
                       >
                         <ArrowRightLeft className="h-3.5 w-3.5" />
+                      </Button>
+
+                      {/* Botão Transferir direto para Aprovados (tipo oposto: Existentes -> Novos | Novos -> Existentes) */}
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50"
+                        title={
+                          selectedOption === "servicos_existentes"
+                            ? "Transferir para Novos Serviços (direto para Aprovados)"
+                            : "Transferir para Serviços Existentes (direto para Aprovados)"
+                        }
+                        onClick={() => handleOpenTransferServicoAprovadoDialog(servico)}
+                      >
+                        <Send className="h-3.5 w-3.5" />
                       </Button>
 
                       {/* Botão Excluir (lixeira): visível apenas para novos serviços criados pela diretoria */}
@@ -5824,6 +6087,23 @@ const DiretoriaAprovacao = () => {
                       <Button
                         variant="outline"
                         size="sm"
+                        className="gap-2 text-emerald-700 border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                        disabled={isPeriodExpired}
+                        onClick={() => handleOpenBulkTransferServicosAprovadoDialog("servicos_proprios")}
+                        title={
+                          selectedOption === "servicos_existentes"
+                            ? "Transferir selecionados para Novos Serviços (direto para Aprovados)"
+                            : "Transferir selecionados para Serviços Existentes (direto para Aprovados)"
+                        }
+                      >
+                        <ArrowRightLeft className="h-4 w-4" />
+                        {selectedOption === "servicos_existentes"
+                          ? `Transferir para Novos Serviços (${selectedServicos.size})`
+                          : `Transferir para Serviços Existentes (${selectedServicos.size})`}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
                         className="gap-2 text-muted-foreground"
                         disabled={isDevolverServicosBlocked || isPeriodExpired}
                         onClick={() => setActionServicosDialog({ open: true, action: "devolver" })}
@@ -5893,6 +6173,32 @@ const DiretoriaAprovacao = () => {
                       <X className="h-3.5 w-3.5" />
                     </button>
                   )}
+                </div>
+                <div className="inline-flex items-center rounded-lg border bg-muted/40 p-1 gap-1 flex-wrap">
+                  {(
+                    [
+                      { key: "todos", label: "Todos", count: ownServicosTipoCounts.todos, activeCls: "bg-white text-slate-900 shadow-sm" },
+                      { key: "renovacao", label: "Renovação", count: ownServicosTipoCounts.renovacao, activeCls: "bg-white text-blue-700 shadow-sm" },
+                      { key: "outros", label: "Outros", count: ownServicosTipoCounts.outros, activeCls: "bg-white text-slate-800 shadow-sm" },
+                      { key: "novo", label: "Novo", count: ownServicosTipoCounts.novo, activeCls: "bg-white text-purple-700 shadow-sm" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => {
+                        setOwnServicosTipoFilter(opt.key);
+                        setOwnServicosCurrentPage(1);
+                      }}
+                      className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                        ownServicosTipoFilter === opt.key
+                          ? opt.activeCls
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {opt.label} ({opt.count})
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -5997,6 +6303,32 @@ const DiretoriaAprovacao = () => {
                     🔄 {showOnlyTransferidosServicos ? "Mostrando apenas transferidos" : `Transferidos (${countTransferidosServicos})`}
                   </Button>
                 )}
+                <div className="inline-flex items-center rounded-lg border bg-muted/40 p-1 gap-1 flex-wrap">
+                  {(
+                    [
+                      { key: "todos", label: "Todos", count: servicosTipoCounts.todos, activeCls: "bg-white text-slate-900 shadow-sm" },
+                      { key: "renovacao", label: "Renovação", count: servicosTipoCounts.renovacao, activeCls: "bg-white text-blue-700 shadow-sm" },
+                      { key: "outros", label: "Outros", count: servicosTipoCounts.outros, activeCls: "bg-white text-slate-800 shadow-sm" },
+                      { key: "novo", label: "Novo", count: servicosTipoCounts.novo, activeCls: "bg-white text-purple-700 shadow-sm" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => {
+                        setServicosTipoFilter(opt.key);
+                        setServicosCurrentPage(1);
+                      }}
+                      className={`px-3 py-1 rounded-md text-xs font-semibold transition-all ${
+                        servicosTipoFilter === opt.key
+                          ? opt.activeCls
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {opt.label} ({opt.count})
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -6151,6 +6483,23 @@ const DiretoriaAprovacao = () => {
                           >
                             <ArrowRightLeft className="h-4 w-4" />
                             Transferir para Gerência ({selectedServicos.size})
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="gap-2 text-emerald-700 border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                            onClick={() => handleOpenBulkTransferServicosAprovadoDialog("servicos_recebidos")}
+                            disabled={selectedServicos.size === 0 || isPeriodExpired}
+                            title={
+                              selectedOption === "servicos_existentes"
+                                ? "Transferir selecionados para Novos Serviços (direto para Aprovados)"
+                                : "Transferir selecionados para Serviços Existentes (direto para Aprovados)"
+                            }
+                          >
+                            <ArrowRightLeft className="h-4 w-4" />
+                            {selectedOption === "servicos_existentes"
+                              ? `Transferir para Novos Serviços (${selectedServicos.size})`
+                              : `Transferir para Serviços Existentes (${selectedServicos.size})`}
                           </Button>
                           <Button 
                             size="sm" 

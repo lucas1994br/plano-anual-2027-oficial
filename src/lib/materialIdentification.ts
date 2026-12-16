@@ -28,6 +28,15 @@ export function isMeaningfulMaterialText(value?: string | null): boolean {
   return !PLACEHOLDER_TEXTS.has(String(value).trim().toLowerCase());
 }
 
+export function hasValidMaterialIdentification(item?: {
+  codigo?: unknown;
+  descricao?: string | null;
+} | null): boolean {
+  if (!item) return false;
+  const code = Number(item.codigo);
+  return (Number.isFinite(code) && code > 0) || isMeaningfulMaterialText(item.descricao);
+}
+
 /**
  * Extrai código numérico de IDs sintéticos no formato "item-12345".
  */
@@ -37,6 +46,61 @@ export function extractCodigoFromSyntheticItemId(itemId?: string | null): number
   if (!match) return 0;
   const num = Number(match[1]);
   return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function normalizeUnitForSignature(unidade?: string | null): string {
+  const u = String(unidade || "").trim().toLowerCase();
+  if (!u || u === "un" || u === "und" || u === "unid" || u === "unidade") return "un";
+  return u;
+}
+
+export function buildCatalogSignature(
+  categoria?: string | null,
+  unidade?: string | null,
+  valorUnitario?: number | string | null
+): string {
+  const cat = String(categoria || "").trim().toLowerCase();
+  const un = normalizeUnitForSignature(unidade);
+  const val = Number(valorUnitario ?? 0);
+  if (!cat || !Number.isFinite(val) || val <= 0) return "";
+  return `${cat}|${un}|${val.toFixed(2)}`;
+}
+
+export function buildCatalogPriceSignature(
+  categoria?: string | null,
+  valorUnitario?: number | string | null
+): string {
+  const cat = String(categoria || "").trim().toLowerCase();
+  const val = Number(valorUnitario ?? 0);
+  if (!cat || !Number.isFinite(val) || val <= 0) return "";
+  return `${cat}|${val.toFixed(2)}`;
+}
+
+export function buildCatalogUniqueSignatureMap(
+  items: CatalogItemLike[] | undefined | null
+): Map<string, CatalogItemLike | null> {
+  const map = new Map<string, CatalogItemLike | null>();
+  if (!Array.isArray(items)) return map;
+  for (const item of items) {
+    if (!item || !(Number(item.codigo) > 0) || !isMeaningfulMaterialText(item.descricao)) continue;
+    const sig = buildCatalogSignature(item.categoria, item.unidade, item.valor_unitario);
+    if (sig) {
+      if (map.has(sig)) {
+        map.set(sig, null);
+      } else {
+        map.set(sig, item);
+      }
+    }
+    const priceSig = buildCatalogPriceSignature(item.categoria, item.valor_unitario);
+    if (priceSig) {
+      if (map.has(priceSig)) {
+        map.set(priceSig, null);
+      } else {
+        map.set(priceSig, item);
+      }
+    }
+  }
+  return map;
 }
 
 /**
@@ -53,7 +117,6 @@ export function buildMaterialMetadataFromLogs(
   for (const log of logs) {
     if (!log || log.tabela_afetada !== "solicitacoes") continue;
     const regId = String(log.registro_id || "").trim();
-    if (!regId || regId.startsWith("BULK")) continue;
 
     let det: any = {};
     if (typeof log.detalhes === "string") {
@@ -65,6 +128,31 @@ export function buildMaterialMetadataFromLogs(
     } else if (typeof log.detalhes === "object" && log.detalhes) {
       det = log.detalhes;
     }
+
+    if (Array.isArray(det.itens_origem_info)) {
+      for (const info of det.itens_origem_info) {
+        if (!info || !info.id) continue;
+        const infoId = String(info.id).trim();
+        const infoCodigo = Number(info.codigo ?? info.item_codigo) || 0;
+        const infoItemId = info.item_id ? String(info.item_id).trim() : undefined;
+        const infoDesc = isMeaningfulMaterialText(info.descricao)
+          ? String(info.descricao).trim()
+          : undefined;
+        const infoCat = isMeaningfulMaterialText(info.categoria)
+          ? String(info.categoria).trim()
+          : undefined;
+        if (!infoCodigo && !infoItemId && !infoDesc && !infoCat) continue;
+        const existing = result[infoId] || {};
+        result[infoId] = {
+          item_id: existing.item_id || infoItemId,
+          codigo: existing.codigo || (infoCodigo > 0 ? infoCodigo : undefined),
+          descricao: existing.descricao || infoDesc,
+          categoria: existing.categoria || infoCat,
+        };
+      }
+    }
+
+    if (!regId || regId.startsWith("BULK")) continue;
 
     const rawCodigo = det.item_codigo ?? det.codigo;
     const codigo = Number(rawCodigo) || 0;
@@ -98,6 +186,7 @@ export function resolveSolicitacaoMaterial(params: {
   solicitacao: any;
   catalogoById?: Map<string, CatalogItemLike>;
   catalogoByCodigo?: Map<number, CatalogItemLike>;
+  catalogoBySignature?: Map<string, CatalogItemLike | null>;
   materialDescriptions?: Record<string, string>;
   logMetadataById?: Record<string, LogMaterialMetadata>;
   defaultCategoria?: string;
@@ -112,6 +201,7 @@ export function resolveSolicitacaoMaterial(params: {
     solicitacao: s,
     catalogoById,
     catalogoByCodigo,
+    catalogoBySignature,
     materialDescriptions,
     logMetadataById,
     defaultCategoria = "MATERIAIS DE CUSTEIO",
@@ -127,11 +217,30 @@ export function resolveSolicitacaoMaterial(params: {
     (Number(logMeta?.codigo) > 0 ? Number(logMeta!.codigo) : 0);
   const initialCode = directCode > 0 ? directCode : syntheticCode;
 
-  const catItem =
+  let catItem =
     (initialCode > 0 ? catalogoByCodigo?.get(initialCode) : undefined) ||
     (itemIdKey ? catalogoById?.get(itemIdKey) : undefined) ||
-    s?.item ||
     null;
+
+  if (!catItem && initialCode === 0 && !isMeaningfulMaterialText(s?.descricao) && catalogoBySignature) {
+    const catName = s?.categoria || s?.item?.categoria || logMeta?.categoria;
+    const unitName = s?.unidade || s?.item?.unidade || "UND";
+    const unitVal = s?.valor_unitario ?? s?.valorUnitario ?? s?.item?.valor_unitario;
+    const sig = buildCatalogSignature(catName, unitName, unitVal);
+    if (sig) {
+      catItem = catalogoBySignature.get(sig) || null;
+    }
+    if (!catItem) {
+      const priceSig = buildCatalogPriceSignature(catName, unitVal);
+      if (priceSig) {
+        catItem = catalogoBySignature.get(priceSig) || null;
+      }
+    }
+  }
+
+  if (!catItem && s?.item) {
+    catItem = s.item;
+  }
 
   const resolvedCodigo =
     (initialCode > 0 ? initialCode : 0) ||

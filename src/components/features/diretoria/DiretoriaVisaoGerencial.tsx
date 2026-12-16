@@ -62,6 +62,8 @@ import {
   stripTransferOriginTags,
   TransferOriginInfo,
 } from "@/lib/transferOrigin";
+import { deduplicateServicosById } from "@/lib/deduplicateServicos";
+import { hasValidMaterialIdentification } from "@/lib/materialIdentification";
 
 interface DiretoriaVisaoGerencialProps {
   diretoria: Diretoria;
@@ -244,7 +246,8 @@ export function DiretoriaVisaoGerencial({
       const codigo = Number(rawItem.codigo ?? rawItem.item?.codigo) || 0;
       const gerenciaId = rawItem.gerencia_id || rawItem.gerenciaId;
       const gerenciaSigla = rawItem.gerencia || rawItem.gerenciaSigla;
-      const descricao = rawItem.descricao || rawItem.item?.descricao || rawItem.especificacao || "Sem descrição";
+      const descricao = rawItem.descricao || rawItem.item?.descricao || rawItem.especificacao || "";
+      if (!hasValidMaterialIdentification({ codigo, descricao })) return;
       const categoria = rawItem.categoria || rawItem.item?.categoria || "-";
       const unidade = rawItem.unidade || rawItem.item?.unidade || "UN";
       const prioridade = rawItem.prioridade || rawItem.grauPrioridade || "Média";
@@ -1021,9 +1024,16 @@ export function DiretoriaVisaoGerencial({
         "",
       ];
 
+      const originFilterLabel =
+        detailOriginFilter === "transferidos"
+          ? "Transferidos"
+          : detailOriginFilter === "nativos"
+          ? "Nativos"
+          : "Todos";
+
       const wsAq = XLSX.utils.aoa_to_sheet([
         [`Plano Anual 2027 - Aquisições: ${gSigla} (${gNome})`],
-        [`Gerado em: ${new Date().toLocaleString("pt-BR")}`],
+        [`Filtro Origem: ${originFilterLabel} | Gerado em: ${new Date().toLocaleString("pt-BR")}`],
         [],
         aqHeaders,
         ...aqRows,
@@ -1057,8 +1067,8 @@ export function DiretoriaVisaoGerencial({
       }
       XLSX.utils.book_append_sheet(wb, wsAq, "Aquisições");
 
-      // 2. Aba Serviços Existentes
-      const servExistentes = selectedGerenciaDetail.servicosExistentes || [];
+      // 2. Aba Serviços Existentes (respeitando filtro de busca selecionado)
+      const servExistentes = filteredModalServicosExistentes;
       const seHeaders = [
         "Gerência",
         "ID_DIRETORIA",
@@ -1084,7 +1094,7 @@ export function DiretoriaVisaoGerencial({
         s.valor || 0,
         s.grauPrioridade || "-",
         s.status || "rascunho",
-        s.observacao || "",
+        stripTransferOriginTags(s.observacao) || "",
         s.justificativaRejeicao || "",
       ]);
       const totalValSE = servExistentes.reduce((acc: number, cur: any) => acc + (cur.valor || 0), 0);
@@ -1137,8 +1147,8 @@ export function DiretoriaVisaoGerencial({
       }
       XLSX.utils.book_append_sheet(wb, wsSE, "Serviços Existentes");
 
-      // 3. Aba Novos Serviços
-      const servNovos = selectedGerenciaDetail.servicosNovos || [];
+      // 3. Aba Novos Serviços (respeitando filtro de busca selecionado)
+      const servNovos = filteredModalServicosNovos;
       const snHeaders = [
         "Gerência",
         "ID_DIRETORIA",
@@ -1164,7 +1174,7 @@ export function DiretoriaVisaoGerencial({
         s.valor || 0,
         s.grauPrioridade || "-",
         s.status || "rascunho",
-        s.observacao || "",
+        stripTransferOriginTags(s.observacao) || "",
         s.justificativaRejeicao || "",
       ]);
       const totalValSN = servNovos.reduce((acc: number, cur: any) => acc + (cur.valor || 0), 0);
@@ -1263,9 +1273,9 @@ export function DiretoriaVisaoGerencial({
       return {
         sigla: selectedGerenciaDetail.sigla || "",
         nome: selectedGerenciaDetail.nome || "",
-        aquisicoes: filteredModalAquisicoes,
-        servicosExistentes: filteredModalServicosExistentes,
-        servicosNovos: filteredModalServicosNovos,
+        aquisicoes: deduplicateServicosById(filteredModalAquisicoes),
+        servicosExistentes: deduplicateServicosById(filteredModalServicosExistentes),
+        servicosNovos: deduplicateServicosById(filteredModalServicosNovos),
         isDetail: true,
       };
     }
@@ -1280,9 +1290,9 @@ export function DiretoriaVisaoGerencial({
     return {
       sigla: filterObj?.sigla || filterLabel,
       nome: filterObj?.nome || `${diretoria?.nome || siglaUpper} (Visão Gerencial)`,
-      aquisicoes: filteredMatrix.flatMap((g) => g.aquisicaoItems || []),
-      servicosExistentes: filteredMatrix.flatMap((g) => g.servicosExistentes || []),
-      servicosNovos: filteredMatrix.flatMap((g) => g.servicosNovos || []),
+      aquisicoes: deduplicateServicosById(filteredMatrix.flatMap((g) => g.aquisicaoItems || [])),
+      servicosExistentes: deduplicateServicosById(filteredMatrix.flatMap((g) => g.servicosExistentes || [])),
+      servicosNovos: deduplicateServicosById(filteredMatrix.flatMap((g) => g.servicosNovos || [])),
       isDetail: false,
     };
   };
@@ -1448,6 +1458,7 @@ export function DiretoriaVisaoGerencial({
             fontSize: 6.5,
             cellPadding: 1.8,
             valign: "middle",
+            overflow: "linebreak",
           },
           columnStyles: {
             0: { halign: "center", cellWidth: 14 },
@@ -1474,7 +1485,7 @@ export function DiretoriaVisaoGerencial({
         doc.text(`Serviços Existentes (${servExistentes.length} serviços - Total: ${formatCurrency(totalValSeFiltered)})`, 14, currentY);
         currentY += 4;
 
-        const seHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Serviço", "Tipo Contratação", "Contrato / Contratada", "Valor Estimado / Dotação", "Prioridade", "Status"];
+        const seHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Serviço", "Tipo Contratação", "Contrato / Contratada", "Valor Estimado / Dotação", "Prioridade", "Status", "Observação"];
         const seRows = servExistentes.map((s: any) => [
           String(s.gerencia || gSigla),
           String(s.diretoria || siglaUpper),
@@ -1485,6 +1496,7 @@ export function DiretoriaVisaoGerencial({
           formatCurrency(s.valor || 0),
           String(s.grauPrioridade || "-"),
           String(s.status || "rascunho"),
+          stripTransferOriginTags(s.observacao) || "-",
         ]);
 
         autoTable(doc, {
@@ -1496,24 +1508,26 @@ export function DiretoriaVisaoGerencial({
             fillColor: [6, 95, 70],
             textColor: 255,
             fontStyle: "bold",
-            fontSize: 7.5,
+            fontSize: 7,
             halign: "center",
           },
           styles: {
-            fontSize: 7,
-            cellPadding: 2,
+            fontSize: 6.5,
+            cellPadding: 1.8,
             valign: "middle",
+            overflow: "linebreak",
           },
           columnStyles: {
-            0: { halign: "center", cellWidth: 16 },
-            1: { halign: "center", cellWidth: 18 },
+            0: { halign: "center", cellWidth: 15 },
+            1: { halign: "center", cellWidth: 15 },
             2: { halign: "center", cellWidth: 12 },
             3: { halign: "left" },
-            4: { halign: "left", cellWidth: 35 },
-            5: { halign: "left", cellWidth: 38 },
-            6: { halign: "right", cellWidth: 28, fontStyle: "bold" },
-            7: { halign: "center", cellWidth: 18 },
-            8: { halign: "center", cellWidth: 20 },
+            4: { halign: "left", cellWidth: 28 },
+            5: { halign: "left", cellWidth: 34 },
+            6: { halign: "right", cellWidth: 24, fontStyle: "bold" },
+            7: { halign: "center", cellWidth: 16 },
+            8: { halign: "center", cellWidth: 18 },
+            9: { halign: "left", cellWidth: 28 },
           },
         });
       }
@@ -1525,7 +1539,7 @@ export function DiretoriaVisaoGerencial({
         doc.text(`Novos Serviços (${servNovos.length} novos serviços - Total: ${formatCurrency(totalValSnFiltered)})`, 14, currentY);
         currentY += 4;
 
-        const snHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Novo Serviço", "Justificativa da Demanda", "Tipo Contratação", "Previsão Início", "Estimativa de Valor", "Prioridade", "Status"];
+        const snHeaders = ["Gerência", "ID_DIRETORIA", "Item", "Objeto do Novo Serviço", "Justificativa da Demanda", "Tipo Contratação", "Previsão Início", "Estimativa de Valor", "Prioridade", "Status", "Observação"];
         const snRows = servNovos.map((s: any) => [
           String(s.gerencia || gSigla),
           String(s.diretoria || siglaUpper),
@@ -1537,6 +1551,7 @@ export function DiretoriaVisaoGerencial({
           formatCurrency(s.valor || 0),
           String(s.grauPrioridade || "-"),
           String(s.status || "rascunho"),
+          stripTransferOriginTags(s.observacao) || "-",
         ]);
 
         autoTable(doc, {
@@ -1548,25 +1563,27 @@ export function DiretoriaVisaoGerencial({
             fillColor: [91, 33, 182],
             textColor: 255,
             fontStyle: "bold",
-            fontSize: 7.5,
+            fontSize: 7,
             halign: "center",
           },
           styles: {
-            fontSize: 7,
-            cellPadding: 2,
+            fontSize: 6.5,
+            cellPadding: 1.8,
             valign: "middle",
+            overflow: "linebreak",
           },
           columnStyles: {
-            0: { halign: "center", cellWidth: 16 },
-            1: { halign: "center", cellWidth: 18 },
+            0: { halign: "center", cellWidth: 15 },
+            1: { halign: "center", cellWidth: 15 },
             2: { halign: "center", cellWidth: 12 },
             3: { halign: "left" },
-            4: { halign: "left", cellWidth: 38 },
-            5: { halign: "left", cellWidth: 30 },
-            6: { halign: "center", cellWidth: 20 },
-            7: { halign: "right", cellWidth: 28, fontStyle: "bold" },
-            8: { halign: "center", cellWidth: 16 },
-            9: { halign: "center", cellWidth: 18 },
+            4: { halign: "left", cellWidth: 32 },
+            5: { halign: "left", cellWidth: 24 },
+            6: { halign: "center", cellWidth: 18 },
+            7: { halign: "right", cellWidth: 24, fontStyle: "bold" },
+            8: { halign: "center", cellWidth: 15 },
+            9: { halign: "center", cellWidth: 17 },
+            10: { halign: "left", cellWidth: 26 },
           },
         });
       }
@@ -1664,21 +1681,21 @@ export function DiretoriaVisaoGerencial({
       ]);
 
       const matrizTotalRow = [
-        `TOTAL DIRETORIA ${siglaUpper}`,
-        `Diretoria ${diretoria?.nome || siglaUpper}`,
-        totals.qtdAquisicao,
-        totals.valorAquisicao,
-        totals.qtdServicosExistentes,
-        totals.valorServicosExistentes,
-        totals.qtdServicosNovos,
-        totals.valorServicosNovos,
-        totals.totalSolicitacoes,
-        totals.aprovadasCount,
-        totals.pendentesCount,
-        totals.rejeitadasCount,
-        totals.valorTotalGeral,
-        totals.orcamentoTotalDiretoria,
-        totals.saldoGeralDiretoria,
+        activeGerencia ? `TOTAL ${activeGerencia.sigla}` : `TOTAL DIRETORIA ${siglaUpper}`,
+        activeGerencia ? activeGerencia.nome : `Diretoria ${diretoria?.nome || siglaUpper}`,
+        displayTotals.qtdAquisicao,
+        displayTotals.valorAquisicao,
+        displayTotals.qtdServicosExistentes,
+        displayTotals.valorServicosExistentes,
+        displayTotals.qtdServicosNovos,
+        displayTotals.valorServicosNovos,
+        displayTotals.totalSolicitacoes,
+        displayTotals.aprovadasCount,
+        displayTotals.pendentesCount,
+        displayTotals.rejeitadasCount,
+        displayTotals.valorTotalGeral,
+        displayTotals.orcamentoTotalDiretoria,
+        displayTotals.saldoGeralDiretoria,
       ];
 
       const wsMatriz = XLSX.utils.aoa_to_sheet([

@@ -30,6 +30,11 @@ import { BulkEditAquisicaoDialog, BulkEditServicosDialog } from "@/components/co
 import { ServicoEditDialog, AquisicaoEditDialog } from "@/components/common/ItemEditDialogs";
 import { PlanFilters } from "@/components/forms/PlanFilters";
 import { formatContratoMask } from "@/lib/utils";
+import {
+  deduplicateCatalogoServicos,
+  deduplicateServicosById,
+  normalizeServicoItemKey,
+} from "@/lib/deduplicateServicos";
 import { PlanTable } from "@/components/tables/PlanTable";
 import { BudgetConsumptionCard } from "@/components/features/orcamento/BudgetConsumptionCard";
 import { AdminBudgetConfig } from "@/lib/adminBudgetConfig";
@@ -458,7 +463,8 @@ import {
     return new Set(
       (servicosCatalogoData as any[])
         .filter((c: any) => String(c.tipo_contratacao || c.tipoContratacao || "").trim().toLowerCase() !== "novo")
-        .map((c: any) => String(c.item))
+        .map((c: any) => normalizeServicoItemKey(c.item))
+        .filter(Boolean)
     );
   }, [servicosCatalogoData]);
 
@@ -466,7 +472,8 @@ import {
     return new Set(
       (servicosCatalogoData as any[])
         .filter((c: any) => String(c.tipo_contratacao || c.tipoContratacao || "").trim().toLowerCase() === "novo")
-        .map((c: any) => String(c.item))
+        .map((c: any) => normalizeServicoItemKey(c.item))
+        .filter(Boolean)
     );
   }, [servicosCatalogoData]);
 
@@ -476,12 +483,12 @@ import {
         .filter((s: ServicoItem) => {
           const matchItem = selectedServicos.has(s.item) || selectedServicos.has(String(s.item) as any) || selectedServicos.has(Number(s.item) as any);
           const matchId = s.id && selectedServicos.has(s.id as any);
-          return servicosCatalogoExistentesSet.has(String(s.item)) && (matchItem || matchId);
+          return servicosCatalogoExistentesSet.has(normalizeServicoItemKey(s.item)) && (matchItem || matchId);
         })
         .reduce((acc: number, s: ServicoItem) => acc + (s.dotacaoOrcamentaria || s.estimativaValor || 0), 0);
     }
     return servicosData
-      .filter((s: ServicoItem) => servicosCatalogoExistentesSet.has(String(s.item)) && isEnviadoOuAprovado(s.status))
+      .filter((s: ServicoItem) => servicosCatalogoExistentesSet.has(normalizeServicoItemKey(s.item)) && isEnviadoOuAprovado(s.status))
       .reduce((acc: number, s: ServicoItem) => acc + (s.dotacaoOrcamentaria || s.estimativaValor || 0), 0);
   }, [servicosData, servicosCatalogoExistentesSet, selectedServicos]);
 
@@ -491,12 +498,12 @@ import {
         .filter((s: ServicoItem) => {
           const matchItem = selectedServicos.has(s.item) || selectedServicos.has(String(s.item) as any) || selectedServicos.has(Number(s.item) as any);
           const matchId = s.id && selectedServicos.has(s.id as any);
-          return !servicosCatalogoExistentesSet.has(String(s.item)) && (matchItem || matchId);
+          return !servicosCatalogoExistentesSet.has(normalizeServicoItemKey(s.item)) && (matchItem || matchId);
         })
         .reduce((acc: number, s: ServicoItem) => acc + (s.dotacaoOrcamentaria || s.estimativaValor || 0), 0);
     }
     return servicosData
-      .filter((s: ServicoItem) => !servicosCatalogoExistentesSet.has(String(s.item)) && isEnviadoOuAprovado(s.status))
+      .filter((s: ServicoItem) => !servicosCatalogoExistentesSet.has(normalizeServicoItemKey(s.item)) && isEnviadoOuAprovado(s.status))
       .reduce((acc: number, s: ServicoItem) => acc + (s.dotacaoOrcamentaria || s.estimativaValor || 0), 0);
   }, [servicosData, servicosCatalogoExistentesSet, selectedServicos]);
 
@@ -1761,11 +1768,12 @@ import {
 
     const isServicoReadOnly = (s: ServicoItem) => s.status !== "rascunho" && s.status !== "rejeitado";
     
-    // Split catalog items into Existentes and Novos
-    const catalogoExistentes = (servicosCatalogoData as any[]).filter(
+    // Split catalog items into Existentes and Novos (deduplicados por item/id)
+    const catalogoUnico = deduplicateCatalogoServicos(servicosCatalogoData as any[]);
+    const catalogoExistentes = catalogoUnico.filter(
       (c) => String(c.tipo_contratacao || c.tipoContratacao || "").trim().toLowerCase() !== "novo"
     );
-    const catalogoNovos = (servicosCatalogoData as any[]).filter(
+    const catalogoNovos = catalogoUnico.filter(
       (c) => String(c.tipo_contratacao || c.tipoContratacao || "").trim().toLowerCase() === "novo"
     );
 
@@ -1809,14 +1817,26 @@ import {
     };
 
     // Serviços Existentes vêm do catálogo (Painel Administrativo) onde tipo !== 'Novo'
-    const servicosExistentes: ServicoItem[] = catalogoExistentes.map(mapCatalogoToServico);
+    const servicosExistentes: ServicoItem[] = deduplicateServicosById(
+      catalogoExistentes.map(mapCatalogoToServico)
+    );
     
     // Novos Serviços vêm do catálogo (com tipo === 'Novo') + aqueles criados diretamente pela Gerência
     const servicosNovosCatalogo = catalogoNovos.map(mapCatalogoToServico);
-    const servicosNovosCustom = servicos.filter(
-      (s) => !servicosCatalogoExistentesSet.has(String(s.item)) && !servicosCatalogoNovosSet.has(String(s.item))
+    const servicosCatalogoMappedIds = new Set(
+      [...servicosExistentes, ...servicosNovosCatalogo]
+        .map((s) => s.id)
+        .filter((id): id is string => Boolean(id))
     );
-    const servicosNovos: ServicoItem[] = [...servicosNovosCatalogo, ...servicosNovosCustom];
+    const servicosNovosCustom = servicos.filter((s) => {
+      if (s.id && servicosCatalogoMappedIds.has(s.id)) return false;
+      const itemKey = normalizeServicoItemKey(s.item);
+      return !servicosCatalogoExistentesSet.has(itemKey) && !servicosCatalogoNovosSet.has(itemKey);
+    });
+    const servicosNovos: ServicoItem[] = deduplicateServicosById([
+      ...servicosNovosCatalogo,
+      ...servicosNovosCustom,
+    ]);
     const displayedServicos = selectedOption === "servicos_existentes" ? servicosExistentes : servicosNovos;
     
     const trimmedServicoSearch = searchTerm.trim().toLowerCase();
@@ -2028,7 +2048,7 @@ import {
                     const isSelectable = showOnlySent ? Boolean(servico.id) : !isServicoLocked;
                     return (
                       <tr
-                        key={servico.id || index}
+                        key={servico.id || `catalogo-${normalizeServicoItemKey(servico.item) || index}`}
                         className={`border-b ${isServicoLocked && !showOnlySent ? "opacity-80" : "hover:bg-muted/20"} ${index % 2 === 0 ? "bg-background" : "bg-muted/10"}`}
                       >
                         <td className="p-3">
