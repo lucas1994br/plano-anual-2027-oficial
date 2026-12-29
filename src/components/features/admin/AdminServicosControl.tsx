@@ -52,9 +52,9 @@ import {
   getGerenciasByDiretoria,
   getTodasGerencias,
   transferirContratoServicos,
-  transferirServicosParaGerenciaBulk,
-  supabase
+  transferirServicosParaGerenciaBulk
 } from "@/lib/services.ts";
+import { gsGetServicos, gsUpdateServicoCatalogo } from "@/lib/googleSheetsClient.ts";
 import { GrauPrioridade } from "@/types/plan.ts";
 
 import {
@@ -495,30 +495,25 @@ export function AdminServicosControl() {
           ? [item]
           : (servicos as ServicoCatalogo[]).filter(s => selectedIds.includes(s.id));
 
-        const itemNumbers = itemsToTransfer.map(s => s.item);
+        const itemNumbers = itemsToTransfer.map(s => Number(s.item));
 
-        let query = supabase.from("servicos").select("id, item");
-        if (sourceDiretoriaId) {
-          query = query.eq("diretoria_id", sourceDiretoriaId);
-        }
-        query = query.in("item", itemNumbers);
+        const existingServicos = await gsGetServicos(
+          sourceDiretoriaId ? { diretoria_id: sourceDiretoriaId } : {}
+        );
 
-        const { data: existingServicos } = await query;
-
-        const servIds = (existingServicos || []).map((s: any) => s.id);
+        const servIds = (Array.isArray(existingServicos) ? existingServicos : [])
+          .filter((s: any) => itemNumbers.includes(Number(s.item)))
+          .map((s: any) => s.id);
         if (servIds.length > 0) {
           await transferirServicosParaGerenciaBulk(servIds, targetGerenciaId, targetDiretoriaId, tagOrigem);
         }
 
         for (const s of itemsToTransfer) {
-          await supabase
-            .from("servicos_catalogo")
-            .update({
-              diretoria_id: targetDiretoriaId,
-              gerencia_id: targetGerenciaId,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", s.id);
+          await gsUpdateServicoCatalogo(s.id, {
+            diretoria_id: targetDiretoriaId,
+            gerencia_id: targetGerenciaId,
+            updated_at: new Date().toISOString(),
+          });
         }
 
         setSelectedIds([]);

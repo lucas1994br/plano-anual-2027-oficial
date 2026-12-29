@@ -7,7 +7,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/lib/supabaseClient";
 import { 
   getPeriodosAtivos, 
   getAllGerencias, 
@@ -1006,12 +1005,7 @@ export function AdminImportCsv() {
               ativo: row._ativo !== undefined ? Boolean(row._ativo) : true
             }));
 
-            if (isGoogleSheetsActive()) {
-              await gsBulkInsert("servicos_catalogo", catalogoPayload);
-            } else {
-              const { error: catalogoError } = await supabase.from("servicos_catalogo").insert(catalogoPayload);
-              if (catalogoError) throw catalogoError;
-            }
+            await gsBulkInsert("servicos_catalogo", catalogoPayload);
 
             const servicosPayload: any[] = [];
             rowsToInsert.forEach(row => {
@@ -1047,17 +1041,9 @@ export function AdminImportCsv() {
               });
             });
 
-            if (isGoogleSheetsActive()) {
-              for (let i = 0; i < servicosPayload.length; i += 500) {
-                const chunk = servicosPayload.slice(i, i + 500);
-                await gsBulkInsert("servicos", chunk);
-              }
-            } else {
-              for (let i = 0; i < servicosPayload.length; i += 500) {
-                const chunk = servicosPayload.slice(i, i + 500);
-                const { error: servicosError } = await supabase.from("servicos").insert(chunk);
-                if (servicosError) throw servicosError;
-              }
+            for (let i = 0; i < servicosPayload.length; i += 500) {
+              const chunk = servicosPayload.slice(i, i + 500);
+              await gsBulkInsert("servicos", chunk);
             }
           }
 
@@ -1091,12 +1077,7 @@ export function AdminImportCsv() {
           valor_unitario: row.valor_unitario
         }));
 
-        if (isGoogleSheetsActive()) {
-          await gsBulkInsert("itens_catalogo", payload);
-        } else {
-          const { error } = await supabase.from("itens_catalogo").insert(payload);
-          if (error) throw error;
-        }
+        await gsBulkInsert("itens_catalogo", payload);
       } else {
         const isNovos = importType === "servicos_novos";
         const catalogoPayload = data.rows.map(row => ({
@@ -1115,12 +1096,7 @@ export function AdminImportCsv() {
           ativo: row._ativo !== undefined ? Boolean(row._ativo) : true
         }));
 
-        if (isGoogleSheetsActive()) {
-          await gsBulkInsert("servicos_catalogo", catalogoPayload);
-        } else {
-          const { error: catalogoError } = await supabase.from("servicos_catalogo").insert(catalogoPayload);
-          if (catalogoError) throw catalogoError;
-        }
+        await gsBulkInsert("servicos_catalogo", catalogoPayload);
 
         const servicosPayload: any[] = [];
         data.rows.forEach(row => {
@@ -1156,17 +1132,9 @@ export function AdminImportCsv() {
           });
         });
 
-        if (isGoogleSheetsActive()) {
-          for (let i = 0; i < servicosPayload.length; i += 500) {
-            const chunk = servicosPayload.slice(i, i + 500);
-            await gsBulkInsert("servicos", chunk);
-          }
-        } else {
-          for (let i = 0; i < servicosPayload.length; i += 500) {
-            const chunk = servicosPayload.slice(i, i + 500);
-            const { error: servicosError } = await supabase.from("servicos").insert(chunk);
-            if (servicosError) throw servicosError;
-          }
+        for (let i = 0; i < servicosPayload.length; i += 500) {
+          const chunk = servicosPayload.slice(i, i + 500);
+          await gsBulkInsert("servicos", chunk);
         }
       }
       

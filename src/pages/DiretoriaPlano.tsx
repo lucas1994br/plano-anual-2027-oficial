@@ -132,16 +132,16 @@ const DiretoriaPlano = () => {
   }, [gerenciasSemDiretoria, siglaUpper]);
 
   const handleUpdateQtdEstimada = (codigo: number, qtdEstimada: number) => {
-    // TODO: Atualizar no Supabase
+    // TODO: Atualizar via API Node.js / Google Sheets
   };
   const handleUpdateUnidade = (codigo: number, unidade: string) => {
-    // TODO: Atualizar no Supabase
+    // TODO: Atualizar via API Node.js / Google Sheets
   };
   const handleUpdateObservacao = (codigo: number, observacao: string) => {
-    // TODO: Atualizar no Supabase
+    // TODO: Atualizar via API Node.js / Google Sheets
   };
   const handleUpdatePrioridade = (codigo: number, prioridade: PlanItem["prioridade"]) => {
-    // TODO: Atualizar no Supabase
+    // TODO: Atualizar via API Node.js / Google Sheets
   };
 
   if (!diretoria) {

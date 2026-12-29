@@ -45,9 +45,9 @@ import {
   getDiretorias,
   getTodasGerencias,
   transferirCategoriaAquisicao,
-  transferirSolicitacoesParaGerenciaBulk,
-  supabase
+  transferirSolicitacoesParaGerenciaBulk
 } from "@/lib/services.ts";
+import { gsGetSolicitacoes } from "@/lib/googleSheetsClient.ts";
 import getItensCatalogo from "@/lib/services.ts";
 
 import {
@@ -348,17 +348,15 @@ export function AdminCatalogItemControl() {
           ? [item]
           : uniqueItens.filter(i => selectedIds.includes(i.id));
 
-        const codigos = itemsToTransfer.map(i => i.codigo);
+        const codigos = itemsToTransfer.map(i => Number(i.codigo));
 
-        let query = supabase.from("solicitacoes").select("id, codigo");
-        if (sourceDiretoriaId) {
-          query = query.eq("diretoria_id", sourceDiretoriaId);
-        }
-        query = query.in("codigo", codigos);
+        const existingSols = await gsGetSolicitacoes(
+          sourceDiretoriaId ? { diretoria_id: sourceDiretoriaId } : {}
+        );
 
-        const { data: existingSols } = await query;
-
-        const solIds = (existingSols || []).map((s: any) => s.id);
+        const solIds = (Array.isArray(existingSols) ? existingSols : [])
+          .filter((s: any) => codigos.includes(Number(s.codigo)))
+          .map((s: any) => s.id);
         if (solIds.length > 0) {
           await transferirSolicitacoesParaGerenciaBulk(solIds, targetGerenciaId, targetDiretoriaId, tagOrigem);
         }

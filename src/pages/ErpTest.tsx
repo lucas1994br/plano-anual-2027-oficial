@@ -58,7 +58,7 @@ export default function ErpTest() {
       <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded">
         <p className="text-sm">
           ✅ <strong>Sistema ERP funcionando!</strong> Este é um teste com dados mockados. 
-          Configure o Supabase para ver dados reais.
+          Configure a API Node.js / Google Planilhas para ver dados reais.
         </p>
       </div>
 

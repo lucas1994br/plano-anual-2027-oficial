@@ -145,7 +145,7 @@ export function processDashboardData(params: DashboardProcessParams) {
     }
   }
 
-  // 2. Processamento Supabase (Anos != 2026)
+  // 2. Processamento Google Planilhas / API Node.js (Anos != 2026)
   if (filtroAno !== "2026") {
     const gerenciasById: Record<string, string> = {};
     todasGerencias.forEach(g => {

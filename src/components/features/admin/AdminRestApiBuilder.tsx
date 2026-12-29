@@ -32,11 +32,10 @@ import { toast } from "sonner";
 import { 
   GOOGLE_SPREADSHEET_URL, 
   GOOGLE_SPREADSHEET_ID, 
-  GOOGLE_SPREADSHEET_GID,
-  GOOGLE_SCRIPT_URL
+  GOOGLE_SPREADSHEET_GID
 } from "@/lib/googleSheetsClient";
 
-const DEFAULT_SCRIPT_URL = GOOGLE_SCRIPT_URL;
+const DEFAULT_SCRIPT_URL = `${typeof window !== "undefined" ? window.location.origin : ""}/api`;
 
 interface TableMetadata {
   id: string;
@@ -350,7 +349,7 @@ export function AdminRestApiBuilder() {
   const [pingDuration, setPingDuration] = useState<number | null>(null);
   const [isCheckingPing, setIsCheckingPing] = useState<boolean>(false);
 
-  const scriptUrl = GOOGLE_SCRIPT_URL;
+  const scriptUrl = DEFAULT_SCRIPT_URL;
 
   const currentTable = TABLES.find(t => t.id === selectedTableId) || TABLES[0];
 

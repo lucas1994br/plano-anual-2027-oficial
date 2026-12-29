@@ -253,22 +253,15 @@ const Home = () => {
               <div className="flex gap-3">
                 <div className="flex-shrink-0 font-bold text-primary">1.</div>
                 <div>
-                  <p className="font-medium">Criar tabelas no Supabase</p>
-                  <p className="text-xs text-muted-foreground">Execute <code className="bg-muted px-1 rounded">supabase/schema.sql</code> no SQL Editor</p>
+                  <p className="font-medium">Iniciar o servidor Node.js</p>
+                  <p className="text-xs text-muted-foreground">Verifique se a API Node.js está ativa em <code className="bg-muted px-1 rounded">/api/health</code></p>
                 </div>
               </div>
               <div className="flex gap-3">
                 <div className="flex-shrink-0 font-bold text-primary">2.</div>
                 <div>
-                  <p className="font-medium">Popular dados iniciais</p>
-                  <p className="text-xs text-muted-foreground">Execute <code className="bg-muted px-1 rounded">supabase/seed.sql</code> no SQL Editor</p>
-                </div>
-              </div>
-              <div className="flex gap-3">
-                <div className="flex-shrink-0 font-bold text-primary">3.</div>
-                <div>
-                  <p className="font-medium">Deploy da Edge Function</p>
-                  <p className="text-xs text-muted-foreground">Execute <code className="bg-muted px-1 rounded">supabase functions deploy validate-access-code</code></p>
+                  <p className="font-medium">Configurar variáveis do Google Planilhas</p>
+                  <p className="text-xs text-muted-foreground">Defina <code className="bg-muted px-1 rounded">GOOGLE_SPREADSHEET_ID</code> e <code className="bg-muted px-1 rounded">GOOGLE_SCRIPT_URL</code> (ou Service Account) no <code className="bg-muted px-1 rounded">.env</code></p>
                 </div>
               </div>
             </div>

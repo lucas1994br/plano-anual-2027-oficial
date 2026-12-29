@@ -28,6 +28,7 @@ import { AdminImportCsv } from "../components/features/admin/AdminImportCsv.tsx"
 import { AdminVisaoGeral } from "../components/features/admin/AdminVisaoGeral.tsx";
 import { AdminRestricoesControl } from "../components/features/admin/AdminRestricoesControl.tsx";
 import { AdminRestApiBuilder } from "../components/features/admin/AdminRestApiBuilder.tsx";
+import { AdminBackupControl } from "../components/features/admin/AdminBackupControl.tsx";
 import { getDiretoriasComDetalhes, getTodosPeriodos, createPeriodo, updatePeriodo, cleanupDuplicatePeriodos } from "../lib/services.ts";
 import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -259,6 +260,7 @@ const AdminPanel = () => {
               <TabsTrigger value="logs-orcamentarios" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Trilha Financeira</TabsTrigger>
               <TabsTrigger value="restricoes" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm">Restrições</TabsTrigger>
               <TabsTrigger value="api-rest" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm text-indigo-700 font-medium">API REST & Power BI</TabsTrigger>
+              <TabsTrigger value="backup" className="text-xs sm:text-sm px-2.5 sm:px-3 py-1.5 shrink-0 data-[state=active]:bg-white data-[state=active]:font-semibold data-[state=active]:shadow-sm text-emerald-700 font-medium">Backup</TabsTrigger>
             </TabsList>
 
             <TabsContent value="visao-geral">
@@ -542,6 +544,10 @@ const AdminPanel = () => {
 
             <TabsContent value="api-rest">
               <AdminRestApiBuilder />
+            </TabsContent>
+
+            <TabsContent value="backup">
+              <AdminBackupControl />
             </TabsContent>
           </Tabs>
         </div>

@@ -1,11 +1,8 @@
 // deno-lint-ignore-file no-explicit-any
 
-const OFFICIAL_DEFAULT_SCRIPT_URL =
-  "https://script.google.com/macros/s/AKfycbzDfO2wQoN-i7u1NlR_k5IK64WwlthyY0JgebAq3fH0Q56fLjcTXDic1iMUTTmKvl4/exec";
-
-export const GOOGLE_SCRIPT_URL =
-  (import.meta.env.VITE_GOOGLE_SCRIPT_URL as string | undefined)?.trim() ||
-  OFFICIAL_DEFAULT_SCRIPT_URL;
+const API_BASE_URL = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || "/api"
+).replace(/\/+$/, "");
 
 export const GOOGLE_SPREADSHEET_URL =
   (import.meta.env.VITE_GOOGLE_SPREADSHEET_URL as string | undefined)?.trim() ||
@@ -37,118 +34,89 @@ export function openOfficialSpreadsheet(gid?: string | number): void {
   }
 }
 
-export const isGoogleSheetsActive = (): boolean => {
-  return Boolean(GOOGLE_SCRIPT_URL && GOOGLE_SCRIPT_URL.startsWith("http"));
-};
+export const isGoogleSheetsActive = (): boolean => true;
 
 /**
- * Executa uma requisição GET para o Web App do Google Apps Script
+ * Executa uma requisição GET através do Back-end Node.js (/api/sheets/:action)
  */
 export async function gsGet<T = any>(
   action: string,
   params: Record<string, string | number | boolean | undefined | null> = {}
 ): Promise<T> {
-  if (!isGoogleSheetsActive()) {
-    throw new Error("VITE_GOOGLE_SCRIPT_URL não configurado");
-  }
-
-  const url = new URL(GOOGLE_SCRIPT_URL);
-  url.searchParams.set("action", action);
+  const searchParams = new URLSearchParams();
 
   Object.entries(params).forEach(([key, val]) => {
     if (val !== undefined && val !== null) {
-      url.searchParams.set(key, String(val));
+      searchParams.set(key, String(val));
     }
   });
 
-  const response = await fetch(url.toString(), {
-    method: "GET",
-  });
+  const qs = searchParams.toString();
+  const endpoint = `${API_BASE_URL}/sheets/${encodeURIComponent(action)}${qs ? `?${qs}` : ""}`;
 
-  if (!response.ok) {
-    throw new Error(`Erro HTTP no Google Apps Script: ${response.status} ${response.statusText}`);
-  }
+  const response = await fetch(endpoint, {
+    method: "GET",
+    credentials: "include",
+  });
 
   const rawText = await response.text();
   let data: any;
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new Error(`Resposta inválida do Google Apps Script (servidor ou timeout): ${rawText.slice(0, 160)}`);
+    throw new Error(`Resposta inválida do servidor Node.js (${action}): ${rawText.slice(0, 160)}`);
   }
 
-  if (data && data.success === false) {
-    throw new Error(data.error || "Erro desconhecido retornado pelo Google Apps Script");
+  if (!response.ok || (data && data.success === false)) {
+    throw new Error(data?.error || `Erro HTTP no servidor (${response.status})`);
   }
 
   return data.data !== undefined ? data.data : data;
 }
 
 /**
- * Executa uma requisição POST para o Web App do Google Apps Script
- * NOTA: Não enviamos o cabeçalho 'Content-Type: application/json' explicitamente
- * para evitar preflight CORS OPTIONS no navegador.
- * Inclui retry automático com backoff suave para contornar concorrência de ScriptLock transitória.
+ * Executa uma requisição POST através do Back-end Node.js (/api/sheets/:action)
  */
 export async function gsPost<T = any>(
   action: string,
   payload: Record<string, any> = {},
   retryCount: number = 0
 ): Promise<T> {
-  if (!isGoogleSheetsActive()) {
-    throw new Error("VITE_GOOGLE_SCRIPT_URL não configurado");
-  }
-
-  const body = JSON.stringify({ action, ...payload });
+  const endpoint = `${API_BASE_URL}/sheets/${encodeURIComponent(action)}`;
 
   try {
-    const response = await fetch(GOOGLE_SCRIPT_URL, {
+    const response = await fetch(endpoint, {
       method: "POST",
-      body,
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(payload),
     });
-
-    if (!response.ok) {
-      if ((response.status === 503 || response.status === 429 || response.status === 500) && retryCount < 2) {
-        await new Promise((res) => setTimeout(res, 700 * (retryCount + 1)));
-        return gsPost<T>(action, payload, retryCount + 1);
-      }
-      throw new Error(`Erro HTTP POST no Google Apps Script: ${response.status} ${response.statusText}`);
-    }
 
     const rawText = await response.text();
     let data: any;
     try {
       data = JSON.parse(rawText);
     } catch {
-      if (retryCount < 2) {
-        await new Promise((res) => setTimeout(res, 700 * (retryCount + 1)));
+      if (retryCount < 1) {
+        await new Promise((res) => setTimeout(res, 400));
         return gsPost<T>(action, payload, retryCount + 1);
       }
-      throw new Error(`Resposta inválida do Google Apps Script (servidor ou timeout): ${rawText.slice(0, 160)}`);
+      throw new Error(`Resposta inválida do servidor Node.js (${action}): ${rawText.slice(0, 160)}`);
     }
 
-    if (data && data.success === false) {
-      const errMsg = String(data.error || "");
-      const isLockError =
-        data.isLockTimeout ||
-        errMsg.toLowerCase().includes("lock") ||
-        errMsg.toLowerCase().includes("ocupado");
-      if (isLockError && retryCount < 2) {
-        await new Promise((res) => setTimeout(res, 800 * (retryCount + 1)));
-        return gsPost<T>(action, payload, retryCount + 1);
-      }
-      throw new Error(data.error || "Erro retornado pelo Google Apps Script");
+    if (!response.ok || (data && data.success === false)) {
+      throw new Error(data?.error || `Erro retornado pelo servidor (${response.status})`);
     }
 
     return data.data !== undefined ? data.data : data;
   } catch (err: any) {
     if (
-      retryCount < 2 &&
+      retryCount < 1 &&
       (err.message?.includes("Failed to fetch") ||
         err.message?.includes("NetworkError") ||
         err.message?.includes("Load failed"))
     ) {
-      await new Promise((res) => setTimeout(res, 800 * (retryCount + 1)));
+      await new Promise((res) => setTimeout(res, 500));
       return gsPost<T>(action, payload, retryCount + 1);
     }
     throw err;
@@ -169,13 +137,25 @@ export const gsCreatePeriodo = (periodo: any) => gsPost("createPeriodo", { perio
 export const gsUpdatePeriodo = (id: string, updates: any) =>
   gsPost("updatePeriodo", { id, updates });
 
-// Códigos de Acesso
-export const gsValidateAccessCode = (
+// Códigos de Acesso (valida no back-end Node.js e grava sessão HttpOnly)
+export const gsValidateAccessCode = async (
   code: string,
   scope: string,
   diretoria_id?: string,
   gerencia_id?: string
-) => gsPost("validateAccessCode", { code, scope, diretoria_id, gerencia_id });
+) => {
+  const response = await fetch(`${API_BASE_URL}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ code, scope, diretoria_id, gerencia_id }),
+  });
+  const data = await response.json();
+  if (!response.ok || data?.success === false) {
+    throw new Error(data?.error || `Erro ao validar código de acesso (${response.status})`);
+  }
+  return data.data !== undefined ? data.data : data;
+};
 
 // Solicitações (Aquisições)
 export const gsGetSolicitacoes = (filters?: {
